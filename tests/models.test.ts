@@ -1,98 +1,48 @@
 // @vitest-environment node
 //
-// The AI model registry FALLBACK must mirror the node's active consensus table (H6 lineup,
-// INFERENCE_REWARD_MINIMUMS_V2_H6). The live list is fetched from /capabilities; this hardcoded list is
-// the offline fallback + the per-model minimum-reward source. A wrong model_id or below-minimum reward
-// would get the AiRequest rejected by consensus.
+// The model registry must mirror the node's tables: a wrong model_id or reward gets the request
+// rejected by consensus.
 
-import { describe, it, expect, afterEach } from "vitest";
-import { AI_MODELS, modelById, effectiveMinRewardSompi, fetchLiveModels } from "../src/mobile/ai/models";
+import { describe, it, expect } from "vitest";
+import { AI_MODELS, modelById, modelsAt } from "../src/mobile/ai/models";
 
-describe("AI model registry (H6 lineup)", () => {
-  it("has the five current tiers with valid 32-byte ids and consensus minimums", () => {
-    expect(AI_MODELS).toHaveLength(5);
-    for (const m of AI_MODELS) {
-      expect(m.id).toMatch(/^[0-9a-f]{64}$/); // 32 bytes hex
-      expect(m.name.length).toBeGreaterThan(0);
-      expect(m.minRewardSompi).toBeGreaterThan(0n);
-    }
-    // Exact H6 values mirrored from keryx-node params.rs (INFERENCE_REWARD_MINIMUMS_V2_H6).
-    expect(AI_MODELS.map((m) => m.name)).toEqual([
-      "Qwen3.5-9B",
-      "GLM-4-9B-0414",
-      "Gemma-4-12B",
-      "Qwen3.8-27B",
-      "Kimi-Linear-48B",
-    ]);
-    expect(AI_MODELS.map((m) => m.minRewardSompi)).toEqual([
-      100_000_000n,
-      150_000_000n,
-      200_000_000n,
-      250_000_000n,
-      400_000_000n,
-    ]);
+// keryx-node params.rs: H18 model ids and INFERENCE_REWARD_MINIMUMS_H18.
+const H18 = [
+  ["d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb5251", 50_000_000n, true],
+  ["d5a0880f9f329233f2e21dcf1dc9cc4381048003200961bb9c47cd67995f7181", 100_000_000n, true],
+  ["01e32fef397f94ef3e0472720fad5a56dc3959529d104a354aaeb39b84e0b5f0", 150_000_000n, false],
+  ["2a75de62c385b4e13408077f387d1c096188f64829e3cec431a928be5445ad8a", 200_000_000n, false],
+  ["7b14b0b4aac301692a393d5c0746a8b73cc550d1fb5fde4aa99fe945bb267c15", 250_000_000n, false],
+  ["750e12bed07fd6c4975f67067a8dfd3cc356b42a4ea70a7c3618f1baa9f82931", 275_000_000n, false],
+  ["3660760659df7f1726c047de0b305462dcd4b22911622c03beee10cd29469967", 300_000_000n, false],
+  ["5b58145dacfc8565254f256ba00e9ee991d99958aeb133876768b13776ccbd75", 400_000_000n, false],
+] as const;
+
+const H18_DAA = 171_205_000;
+
+describe("AI model registry", () => {
+  it("serves the node's H18 lineup from the gate on", () => {
+    const models = modelsAt(H18_DAA);
+    expect(models.map((m) => [m.id, m.flatRewardSompi, m.decision])).toEqual(H18.map((r) => [...r]));
+    expect(models.map((m) => m.tierIndex)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(modelsAt(BigInt(H18_DAA + 1))).toEqual(models);
   });
 
-  it("ids are unique and minimums are strictly ascending by tier", () => {
-    const ids = new Set(AI_MODELS.map((m) => m.id));
-    expect(ids.size).toBe(AI_MODELS.length);
-    for (let i = 1; i < AI_MODELS.length; i++) {
-      expect(AI_MODELS[i].minRewardSompi > AI_MODELS[i - 1].minRewardSompi).toBe(true);
-    }
+  it("serves the previous lineup before the gate", () => {
+    const models = modelsAt(H18_DAA - 1);
+    expect(models).toHaveLength(5);
+    expect(models[0].id).toBe("bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710");
+    expect(models.every((m) => !m.decision)).toBe(true);
   });
 
-  it("effectiveMinRewardSompi adds the node's per-64-token surcharge (ceil)", () => {
-    const glm = AI_MODELS.find((m) => m.name === "GLM-4-9B-0414")!;
-    expect(glm.minRewardSompi).toBe(150_000_000n);
-    // The reported rejection: GLM at 256 max_tokens requires 170_000_000 (150M + 4 × 5M).
-    expect(effectiveMinRewardSompi(glm.minRewardSompi, 256)).toBe(170_000_000n);
-    // ceil semantics + edges
-    expect(effectiveMinRewardSompi(150_000_000n, 0)).toBe(150_000_000n); // no length → base
-    expect(effectiveMinRewardSompi(150_000_000n, 1)).toBe(155_000_000n); // ceil(1/64)=1 step
-    expect(effectiveMinRewardSompi(150_000_000n, 64)).toBe(155_000_000n); // exactly 1 step
-    expect(effectiveMinRewardSompi(150_000_000n, 65)).toBe(160_000_000n); // rolls to 2 steps
-    expect(effectiveMinRewardSompi(150_000_000n, 128)).toBe(160_000_000n); // 2 steps
+  it("defaults to the H18 lineup while the DAA is unknown", () => {
+    expect(AI_MODELS).toEqual(modelsAt(H18_DAA));
+    expect(modelsAt(null)).toEqual(AI_MODELS);
   });
 
-  it("modelById resolves case-insensitively and returns undefined for unknown ids", () => {
-    const m = AI_MODELS[0];
-    expect(modelById(m.id)?.name).toBe(m.name);
-    expect(modelById(m.id.toUpperCase())?.name).toBe(m.name);
-    expect(modelById("deadbeef")).toBeUndefined();
-  });
-});
-
-describe("fetchLiveModels (dynamic /capabilities)", () => {
-  afterEach(() => {
-    delete (globalThis as any).fetch;
-  });
-
-  it("parses the capabilities feed into models (min reward from the known table, sorted asc)", async () => {
-    (globalThis as any).fetch = async () => ({
-      ok: true,
-      json: async () => [
-        { model: "kimi-linear-48b", model_id_hex: "3dc09358ad75c6ef0c9c86ee4f47c4d6acda961fecbd0e4f9cf55e8f0fdffddb", miner_count: "10" },
-        { model: "qwen3.5-9b-abliterated", model_id_hex: "bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710", miner_count: "37" },
-        { model: "brand-new-model", model_id_hex: "aa".repeat(32), miner_count: "1" }, // unknown -> safe default
-        { model: "garbage", model_id_hex: "not-hex" }, // dropped
-      ],
-    });
-    const models = await fetchLiveModels("https://x/api/v1");
-    // Sorted ascending by min reward; the two 400M entries keep input order (stable sort: kimi, then unknown).
-    expect(models.map((m) => m.name)).toEqual(["Qwen3.5-9B", "Kimi-Linear-48B", "brand-new-model"]);
-    expect(models[0].minRewardSompi).toBe(100_000_000n); // qwen3.5-9b known min
-    expect(models[1].minRewardSompi).toBe(400_000_000n); // kimi known min
-    expect(models[2].minRewardSompi).toBe(400_000_000n); // unknown -> safe default (never under-charge)
-  });
-
-  it("falls back to the bundled list on error or empty response", async () => {
-    (globalThis as any).fetch = async () => ({ ok: false });
-    expect(await fetchLiveModels("https://x/api/v1")).toBe(AI_MODELS);
-    (globalThis as any).fetch = async () => ({ ok: true, json: async () => [] });
-    expect(await fetchLiveModels("https://x/api/v1")).toBe(AI_MODELS);
-    (globalThis as any).fetch = async () => {
-      throw new Error("network");
-    };
-    expect(await fetchLiveModels("https://x/api/v1")).toBe(AI_MODELS);
+  it("modelById names models of every era, case-insensitively", () => {
+    expect(modelById(H18[0][0].toUpperCase())?.name).toBe("Kev-4B");
+    expect(modelById("bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710")?.name).toBe("Qwen3.5-9B");
+    expect(modelById("00".repeat(32))).toBeUndefined();
   });
 });
