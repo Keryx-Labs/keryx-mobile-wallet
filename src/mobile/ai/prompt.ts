@@ -4,7 +4,7 @@
 import { byteLength, composePrompt } from "./compose";
 import { buildKeryxContext, fetchLiveFacts, isKeryxQuestion, namesKeryx } from "./keryxContext";
 import { replyLanguageLine } from "./language";
-import { buildWebContext, isLongMessage, isSearchRequest, isWebQuestion, searchWeb, stripWebPrefix, type WebMode } from "./webSearch";
+import { buildWebContext, isSearchRequest, searchWeb, stripWebPrefix, wantsWeb, type WebMode } from "./webSearch";
 import type { AiProviders, FactsApi, NetworkInfo } from "./factsApi";
 
 export const CONTINUE_PROMPT = "Continue exactly where you stopped.";
@@ -24,12 +24,13 @@ export interface ChatPromptArgs {
   history: Exchange[];
   /** The Continue button: resume the last answer instead of asking `draft`. */
   continuing?: boolean;
+  /** Ask `draft` again with a web search, whatever the web mode. */
+  retryWeb?: boolean;
   /** Prompt bytes the model's context takes next to a full-length answer. */
   budgetBytes: number;
   webMode: WebMode;
   webEndpoint?: string;
-  /** The last message of the thread carried web results. */
-  threadOnWeb: boolean;
+  /** The previous question of the thread, for follow-up searches. */
   lastQuestion?: string;
   facts: FactsApi;
   providers: AiProviders | null;
@@ -64,17 +65,15 @@ export async function buildChatPrompt(a: ChatPromptArgs): Promise<ChatPrompt> {
   let webBlock = "";
   let sources: ChatPrompt["sources"];
   let webError: string | undefined;
+  // Auto mode searches every message but small talk, writing tasks, calculations and pasted material.
   const keryxOnly = namesKeryx(draft) && !isSearchRequest(draft) && stripWebPrefix(draft) === draft;
   const withWeb =
-    !continuing &&
-    a.webMode !== "off" &&
-    (a.webMode === "on" || (!keryxOnly && (isWebQuestion(draft) || (a.threadOnWeb && !isLongMessage(draft)))));
+    !!a.retryWeb || (!continuing && a.webMode !== "off" && (a.webMode === "on" || (!keryxOnly && wantsWeb(draft))));
   if (withWeb) {
     const cap = Math.min(WEB_BUDGET_BYTES, budget - byteLength(question) - 256);
     if (cap >= WEB_MIN_BYTES) {
       try {
-        const followUp = a.threadOnWeb || isSearchRequest(draft);
-        const found = await searchWeb(draft, a.webEndpoint, followUp ? a.lastQuestion : undefined);
+        const found = await searchWeb(draft, a.webEndpoint, a.lastQuestion);
         const built = buildWebContext(found, cap);
         webBlock = built.block;
         if (built.sources.length > 0) sources = built.sources;

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../WalletProvider";
 import { Markdown } from "../Markdown";
 import { Button, Card, Toast, copy } from "../kit";
-import { AI_MODELS, modelById, fetchLiveModels, type AiModel } from "../../ai/models";
+import { AI_MODELS, modelById, modelsAt } from "../../ai/models";
 import { EscrowBanner } from "./EscrowBanner";
 import { MIN_AI_REQUEST_PRIORITY_FEE } from "../../ai/payload";
 import { formatKrx, krxNumber } from "../format";
@@ -12,7 +12,9 @@ import { majorityAnswer } from "../../ai/answers";
 import type { AiProviders } from "../../chain";
 import { buildChatPrompt, looksTruncated, normalizeTicker, type Exchange } from "../../ai/prompt";
 import { gatewayFactsApi, toFactsProviders } from "../../ai/factsApi";
-import { loadWebMode, saveWebMode, type WebMode } from "../../ai/webSearch";
+import { admitsNoKnowledge, loadWebMode, saveWebMode, type WebMode } from "../../ai/webSearch";
+import { encodeDecisionRequest, parseOptions, type DecisionKind } from "../../ai/decision";
+import { BLOCKED_MINOR_MESSAGE, isBlockedMinorSexual } from "../../ai/contentGuard";
 
 type Stage = "compose" | "submitted" | "answered";
 
@@ -103,19 +105,6 @@ export function Ai() {
   }, [reloadHistory]);
   const lockedCount = history.filter(isLocked).length;
 
-  const [models, setModels] = useState<AiModel[]>(AI_MODELS);
-  useEffect(() => {
-    let alive = true;
-    void fetchLiveModels().then((live) => {
-      if (!alive || live.length === 0) return;
-      setModels(live);
-      setModelId((cur) => (live.some((m) => m.id === cur) ? cur : live[Math.min(1, live.length - 1)].id));
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
-
   const [providers, setProviders] = useState<AiProviders | null>(null);
   useEffect(() => {
     let alive = true;
@@ -134,17 +123,26 @@ export function Ai() {
     };
   }, [app.aiProviders]);
 
-  // Until the user picks, start on the lightest model that has a miner.
+  // The lineup the node enforces at the current DAA.
+  const daa = providers?.virtualDaaScore;
+  const models = useMemo(() => modelsAt(daa), [daa]);
+
+  // Until the user picks one, follow the largest model that has miners.
   useEffect(() => {
     if (modelChosen.current || !providers) return;
-    const served = models.find((m) => (minersFor(providers, m.id) ?? 0) > 0);
+    const served = [...models].reverse().find((m) => (minersFor(providers, m.id) ?? 0) > 0);
     if (served) setModelId(served.id);
   }, [providers, models]);
+
+  const [decisionKind, setDecisionKind] = useState<DecisionKind>("yesno");
+  const [decisionState, setDecisionState] = useState("");
+  const [decisionOptions, setDecisionOptions] = useState("");
 
   const model = models.find((m) => m.id === modelId) ?? models[0] ?? AI_MODELS[0];
   const miners = minersFor(providers, model.id);
   const promptBytes = byteLength(prompt);
   const tooLong = promptBytes > QUESTION_MAX_BYTES;
+  const optionsReady = !model.decision || decisionKind === "yesno" || parseOptions(decisionKind, decisionOptions).length >= 2;
   const totalSompi = model.flatRewardSompi + MIN_AI_REQUEST_PRIORITY_FEE;
   const totalUsd = app.usd(krxNumber(totalSompi));
   const totalSompiFor = (id: string) =>
@@ -176,36 +174,55 @@ export function Ai() {
   };
 
   /** Sends `draft` as a new conversation, a follow-up in `thread`, or the Continue of its last answer. */
-  const sendMessage = async (opts: { draft: string; thread?: AiHistoryEntry[]; continuing?: boolean; onSent?: () => void }) => {
+  const sendMessage = async (opts: {
+    draft: string;
+    thread?: AiHistoryEntry[];
+    continuing?: boolean;
+    retryWeb?: boolean;
+    onSent?: () => void;
+  }) => {
     setErr(null);
-    const thread = opts.thread ?? [];
-    const last = thread[thread.length - 1];
-    const msgModel = last ? models.find((m) => m.id === last.modelId) ?? model : model;
+    // Asking again with the web replaces the last exchange: it stays out of the context.
+    const thread = opts.retryWeb ? (opts.thread ?? []).slice(0, -1) : opts.thread ?? [];
+    const last = opts.retryWeb ? opts.thread?.[opts.thread.length - 1] : thread[thread.length - 1];
+    const msgModel = last ? models.find((m) => m.id === last.modelId) ?? modelById(last.modelId) ?? model : model;
     const text = opts.draft.trim();
     if (!opts.continuing && !text) return setErr("Enter a prompt.");
+    const decision = msgModel.decision && !opts.continuing ? { kind: decisionKind, options: parseOptions(decisionKind, decisionOptions) } : undefined;
+    const guarded = decision ? [text, decisionState, ...decision.options.flatMap((o) => [o.key, o.description])].join("\n") : text;
+    if (isBlockedMinorSexual(guarded, thread.slice(-3).map((e) => e.prompt))) return setErr(BLOCKED_MINOR_MESSAGE);
     if (byteLength(text) > QUESTION_MAX_BYTES)
       return setErr(`This message is too long for ${msgModel.name}: ${byteLength(text)} bytes, about ${QUESTION_MAX_BYTES} fit.`);
     if (minersFor(providers, msgModel.id) === 0) return setErr(`No miner is serving ${msgModel.name} right now. Nothing has been sent.`);
     setBusy(true);
     try {
-      const history: Exchange[] = thread
-        .filter((e) => e.answer && !isLocked(e))
-        .map((e) => ({ question: e.prompt, answer: e.answer as string }));
-      setStatus(webMode !== "off" ? "Preparing the request…" : "");
-      const built = await buildChatPrompt({
-        draft: text,
-        history,
-        continuing: opts.continuing,
-        budgetBytes: PROMPT_BUDGET_BYTES,
-        webMode,
-        threadOnWeb: !!last?.sources?.length,
-        lastQuestion: last?.prompt,
-        facts: facts.current,
-        providers: toFactsProviders(providers),
-      });
+      // A decision carries its encoded request alone: no history, no facts, no web.
+      const built = decision
+        ? { question: text, prompt: "", sources: undefined, webError: undefined }
+        : await (async () => {
+            const history: Exchange[] = thread
+              .filter((e) => e.answer && !isLocked(e) && !e.decision)
+              .map((e) => ({ question: e.prompt, answer: e.answer as string }));
+            const previous = thread.filter((e) => !e.decision).slice(-1)[0];
+            setStatus(webMode !== "off" || opts.retryWeb ? "Preparing the request…" : "");
+            return buildChatPrompt({
+              draft: text,
+              history,
+              continuing: opts.continuing,
+              retryWeb: opts.retryWeb,
+              budgetBytes: PROMPT_BUDGET_BYTES,
+              webMode,
+              lastQuestion: previous?.prompt,
+              facts: facts.current,
+              providers: toFactsProviders(providers),
+            });
+          })();
       if (built.webError) setErr(`Web search skipped: ${built.webError}`);
-      const maxTokens = maxTokensFor(byteLength(built.prompt));
-      const params = { modelId: msgModel.id, prompt: built.prompt, maxTokens, rewardSompi: msgModel.flatRewardSompi };
+      const maxTokens = decision ? 0 : maxTokensFor(byteLength(built.prompt));
+      const prompt = decision
+        ? encodeDecisionRequest({ kind: decision.kind, state: decisionState.trim(), instructions: text, options: decision.options })
+        : built.prompt;
+      const params = { modelId: msgModel.id, prompt, maxTokens, rewardSompi: msgModel.flatRewardSompi };
       const r = await app.submitAi("", params);
       const entry: AiHistoryEntry = {
         txId: r.txId,
@@ -220,12 +237,14 @@ export function Ai() {
         conversationId: last ? threadOf(last) : r.txId,
         maxTokens,
         sources: built.sources,
+        decision,
       };
       updateAiHistory(app.receiveAddress, r.txId, {
         prompt: entry.prompt,
         conversationId: entry.conversationId,
         maxTokens,
         sources: built.sources,
+        decision,
       });
       setActive(entry);
       firstAnswerAt.current = null;
@@ -272,8 +291,10 @@ export function Ai() {
           return;
         }
         const best = majorityAnswer(state.opened);
-        setStatus(`${best.count} of ${state.opened.length} miner${state.opened.length === 1 ? "" : "s"} gave this answer.`);
-        finish(entry, best.text, { responder: best.responder });
+        setStatus(
+          state.opened.length > 1 ? `${best.count} / ${state.opened.length} miners agree` : ""
+        );
+        finish(entry, best.text, { responder: best.responder, answersOpened: state.opened.length, answersAgreeing: best.count });
         return;
       }
       if (Date.now() - entry.ts > PENDING_TIMEOUT_MS) {
@@ -338,7 +359,7 @@ export function Ai() {
     legacyAttempts.current = 0;
     if (h.answer != null) {
       setAnswer(h.answer);
-      setStatus("");
+      setStatus(h.answersOpened && h.answersOpened > 1 ? `${h.answersAgreeing} / ${h.answersOpened} miners agree` : "");
       setStage("answered");
       return;
     }
@@ -443,7 +464,10 @@ export function Ai() {
                     }`}
                   >
                     <div>
-                      <div className="font-medium text-keryx-ink">{m.name}</div>
+                      <div className="font-medium text-keryx-ink">
+                        {m.name}
+                        {m.decision && <span className="ml-1 text-xs font-normal text-keryx-dim">decisions</span>}
+                      </div>
                       <div className={`text-xs ${n === 0 ? "text-keryx-error" : "text-keryx-dim"}`}>
                         {n === null ? "…" : n === 0 ? "no miner right now" : `${n} miner${n === 1 ? "" : "s"}`}
                       </div>
@@ -456,16 +480,62 @@ export function Ai() {
           </Card>
 
           <Card>
+            {model.decision && (
+              <div className="mb-3 flex flex-col gap-2">
+                <span className="text-sm text-keryx-dim">Answer</span>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      ["yesno", "Yes / no"],
+                      ["choice", "Options"],
+                      ["score", "Score"],
+                    ] as [DecisionKind, string][]
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={() => setDecisionKind(k)}
+                      className={`flex-1 rounded px-3 py-2 text-sm ${
+                        decisionKind === k ? "bg-keryx-green/15 text-keryx-ink ring-1 ring-keryx-green/60" : "bg-keryx-green/[0.03] text-keryx-dim"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <label className="block">
-              <span className="mb-1.5 block text-sm text-keryx-dim">Prompt</span>
+              <span className="mb-1.5 block text-sm text-keryx-dim">{model.decision ? "Question" : "Prompt"}</span>
               <textarea
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                rows={5}
-                placeholder="Ask the model anything…"
+                rows={model.decision ? 3 : 5}
+                placeholder={model.decision ? "What should be decided…" : "Ask the model anything…"}
                 className={`${inputClass} resize-y`}
               />
             </label>
+            {model.decision && (
+              <>
+                <textarea
+                  value={decisionState}
+                  onChange={(e) => setDecisionState(e.target.value)}
+                  rows={3}
+                  placeholder="Context the decision is based on (optional): data, situation, constraints…"
+                  className={`${inputClass} mt-3 resize-y`}
+                />
+                {decisionKind !== "yesno" && (
+                  <textarea
+                    value={decisionOptions}
+                    onChange={(e) => setDecisionOptions(e.target.value)}
+                    rows={4}
+                    placeholder={
+                      decisionKind === "choice" ? 'One option per line, optionally "key: description" (at least 2)' : "One level per line, lowest first (at least 2)"
+                    }
+                    className={`${inputClass} mt-3 resize-y`}
+                  />
+                )}
+              </>
+            )}
             {tooLong && (
               <div className="mt-2 text-xs text-keryx-error">
                 {promptBytes} bytes: too long for this model (about {QUESTION_MAX_BYTES} fit).
@@ -473,6 +543,7 @@ export function Ai() {
             )}
           </Card>
 
+          {!model.decision && (
           <Card>
             <div className="mb-2 text-sm text-keryx-dim">Web search</div>
             <div className="flex gap-2">
@@ -489,9 +560,11 @@ export function Ai() {
               ))}
             </div>
             <div className="mt-2 text-xs text-keryx-dim">
-              The search query goes to the Keryx relay in clear; the request itself stays sealed.
+              Searches the web for every message except small talk, writing tasks, calculations and pasted text. The
+              search query goes to the Keryx relay in clear; the request itself stays sealed.
             </div>
           </Card>
+          )}
 
           <Card>
             <div className="flex items-center justify-between">
@@ -506,7 +579,7 @@ export function Ai() {
             <div className="mt-3">
               <Button
                 onClick={submit}
-                disabled={busy || !prompt.trim() || tooLong || miners === 0}
+                disabled={busy || !prompt.trim() || tooLong || miners === 0 || !optionsReady}
               >
                 {busy ? "Sealing and sending…" : "Send request"}
               </Button>
@@ -617,7 +690,18 @@ export function Ai() {
                 >
                   Copy answer
                 </button>
-                {looksTruncated(answer, active.maxTokens ?? 2_048) && (
+                {!active.decision && !active.sources?.length && admitsNoKnowledge(answer) && (
+                  <button
+                    className="text-sm text-keryx-green"
+                    disabled={busy}
+                    onClick={() =>
+                      sendMessage({ draft: active.prompt, thread: threadMessages(history, threadOf(active)), retryWeb: true })
+                    }
+                  >
+                    Search the web and ask again
+                  </button>
+                )}
+                {!active.decision && looksTruncated(answer, active.maxTokens ?? 2_048) && (
                   <button
                     className="text-sm text-keryx-green"
                     disabled={busy}
@@ -630,7 +714,7 @@ export function Ai() {
             </Card>
           )}
 
-          {stage === "answered" && (
+          {stage === "answered" && !active.decision && (
             <Card>
               <label className="block">
                 <span className="mb-1.5 block text-sm text-keryx-dim">Follow up</span>
