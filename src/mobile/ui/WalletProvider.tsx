@@ -312,7 +312,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         txId: r.txId,
         requestHash: r.requestHash,
         modelId: params.modelId,
-        prompt: params.prompt,
+        prompt: typeof params.prompt === "string" ? params.prompt : "",
         ts: Date.now(),
         feeSompi: r.feeSompi.toString(),
         seedHex: r.seedHex,

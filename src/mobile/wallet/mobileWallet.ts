@@ -20,7 +20,7 @@ import {
 import {
   bytesToHex,
   hexToBytes,
-  openOwnPrompt,
+  openOwnPromptBytes,
   cohortSeed,
   compressPrompt,
   deriveRequestSecret,
@@ -33,6 +33,7 @@ import { keySchedule2ActivationDaa } from "../ai/gates";
 import { MIN_AI_REQUEST_PRIORITY_FEE, aiRequestHashOfPayload } from "../ai/payload";
 import { openAnswers, type OpenedAnswer } from "../ai/answers";
 import { questionOfPrompt } from "../ai/prompt";
+import { decodeDecisionRequest } from "../ai/decision";
 import { signEscrowReclaim, type EscrowUtxo } from "../chain";
 import {
   listEscrows,
@@ -85,7 +86,8 @@ const MAX_CONSOLIDATE_BATCHES = 200;
 
 export interface AiRequestParams {
   modelId: string;
-  prompt: string;
+  /** Chat text, or an encoded decision request (H18 decision tiers). */
+  prompt: string | Uint8Array;
   maxTokens: number;
   rewardSompi: bigint;
   priorityFeeSompi?: bigint;
@@ -536,7 +538,7 @@ export class MobileWallet {
    */
   async submitAiRequest(password: string, params: AiRequestParams): Promise<AiRequestResult> {
     if (!this.addresses) throw new Error("Wallet is locked.");
-    if (!params.prompt.trim()) throw new Error("Enter a prompt.");
+    if (typeof params.prompt === "string" ? !params.prompt.trim() : params.prompt.length === 0) throw new Error("Enter a prompt.");
     if (params.rewardSompi <= 0n) throw new Error("Set an inference reward.");
 
     const phrase = this.signingPhrase(password);
@@ -570,7 +572,9 @@ export class MobileWallet {
     const recipients = sealRecipients(seed, cohort, keysOf(providers.window));
     const room = maxPrivatePromptLen(recipients.length, maxRequestPayloadLen(inputs.length));
     let prompt: string | Uint8Array = params.prompt;
-    if (new TextEncoder().encode(params.prompt).length > room) {
+    if (typeof params.prompt !== "string") {
+      if (params.prompt.length > room) throw new Error("This decision request is too long. Nothing has been sent.");
+    } else if (new TextEncoder().encode(params.prompt).length > room) {
       prompt = await compressPrompt(params.prompt);
       if (prompt.length > room) throw new Error("This message is too long, even compressed. Nothing has been sent.");
     }
@@ -798,15 +802,23 @@ export class MobileWallet {
     for (const e of locked) {
       const secret = deriveRequestSecret(ownerKey.toString(), hexToBytes(e.seedHex!));
       let prompt = e.prompt;
+      let decision = e.decision;
       if (!prompt) {
         try {
           const tx = await this.chain.getRichTransaction(e.txId);
-          prompt = questionOfPrompt(openOwnPrompt(secret, hexToBytes(tx.payloadHex)));
+          const bytes = openOwnPromptBytes(secret, hexToBytes(tx.payloadHex));
+          const asked = decodeDecisionRequest(bytes);
+          if (asked) {
+            prompt = asked.instructions;
+            decision = { kind: asked.kind, options: asked.options };
+          } else {
+            prompt = questionOfPrompt(new TextDecoder().decode(bytes));
+          }
         } catch {
           /* keep the entry; the answer can still be opened */
         }
       }
-      updateAiHistory(owner, e.txId, { secretHex: bytesToHex(secret), prompt });
+      updateAiHistory(owner, e.txId, { secretHex: bytesToHex(secret), prompt, decision });
       n++;
     }
     return n;
@@ -859,7 +871,7 @@ export class MobileWallet {
     if (!entry.secretHex) return { locked: true, recipients: entry.recipients ?? null, opened: [], unreadable: null };
     if (!this.chain.getInferenceResult) throw new Error("This network connection cannot read AI answers.");
     const result = await this.chain.getInferenceResult(entry.txId);
-    const { opened, unreadable } = openAnswers(hexToBytes(entry.secretHex), entry.txId, result.sealedResponses);
+    const { opened, unreadable } = openAnswers(hexToBytes(entry.secretHex), entry.txId, result.sealedResponses, entry.decision);
     return { locked: false, recipients: result.sealedRecipients ?? entry.recipients ?? null, opened, unreadable };
   }
 

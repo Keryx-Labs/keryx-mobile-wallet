@@ -34,7 +34,7 @@ export function sealAnswer(args: {
   requestTxId: string;
   requestPayloadHex: string;
   miner: { secret: Uint8Array; pubHex: string };
-  text: string;
+  text: string | Uint8Array;
 }): string {
   const responder = hexToBytes(args.miner.pubHex);
   const nonce = new Uint8Array(12).fill(5);
@@ -48,6 +48,6 @@ export function sealAnswer(args: {
     key = hkdf32(utf8("KeryxPrivateInferenceV1"), args.requestSecret, utf8("response"), responder);
   }
   const aad = cat(hexToBytes(args.requestTxId), responder);
-  const ct = chacha20poly1305(key, nonce, aad).encrypt(utf8(args.text));
+  const ct = chacha20poly1305(key, nonce, aad).encrypt(typeof args.text === "string" ? utf8(args.text) : args.text);
   return bytesToHex(cat(new Uint8Array([0x00, 0x4b, 0x58, 0x50, 1]), nonce, ct));
 }

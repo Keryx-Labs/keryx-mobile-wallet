@@ -8,6 +8,7 @@
 // cache: a full reinstall recovers it by rescan (see mobileWallet.recoverFromChain).
 
 import { durableGet, durableSet, durableRemove } from "../durable";
+import type { DecisionKind, DecisionOption } from "./decision";
 
 const KEY = "keryx.ai.history.v1";
 const MAX = 100;
@@ -30,6 +31,11 @@ export interface AiHistoryEntry {
   conversationId?: string;
   maxTokens?: number;
   sources?: { title: string; url: string }[];
+  /** Set on a decision request (H18 tiers 0 and 1): how to read its answer. */
+  decision?: { kind: DecisionKind; options: DecisionOption[] };
+  /** Answers that could be opened, and how many of them match the one shown. */
+  answersOpened?: number;
+  answersAgreeing?: number;
 }
 
 interface RawStore {
