@@ -2,6 +2,26 @@
 
 All notable changes to the mobile app. Format loosely follows Keep a Changelog.
 
+## [1.2.0] — 2026-12-08 (H18 models, decisions)
+
+### Added
+- **H18 lineup:** the eight tiers of the network, from Gemma-4-26B-A4B to DeepSeek-V4.1-Flash, with
+  the fixed price of each model (0.5 to 4 KRX). The app follows the lineup of the current block.
+- **Decisions** with Kev-4B and GLiDE-9B: yes / no, one option among several, or a score, with an
+  optional context. The answer shows the probability of each option.
+- **Search the web and ask again** when a model says it lacks current information.
+- **Miner agreement** under each answer ("3 / 4 miners agree").
+
+### Changed
+- **Web search on by default** for most questions; small talk, writing tasks, calculations and pasted
+  code are not searched.
+- The default model is the largest one with miners online.
+- Keryx facts and the embedded whitepaper (v1.7) are up to date.
+
+### Fixed
+- Requests that must not be sent are refused before anything is paid.
+- Decisions restored from the chain after a reinstall open as decisions.
+
 ## [1.1.0] — 2026-11-09 (private AI chat, mining tab)
 
 ### Added
