@@ -9,11 +9,12 @@
 
 import * as kaspa from "../../sdk/kaspa.js";
 import type { Utxo } from "./types";
+import { isH19Active, transactionFeeSompi } from "../ai/lineup";
 import { buildBroadcastBody, BroadcastTx, SerializableTx } from "./broadcast";
 
 // Keryx consensus limits, matched to the desktop wallet (verified against a live node).
 export const MAX_TX_INPUTS = 80;
-export const KERYX_MIN_FEE = 30_000_000n; // 0.3 KRX minimum relay fee (sompi)
+export const KERYX_MIN_FEE = 30_000_000n; // 0.3 KRX minimum relay fee (sompi), until First Contact
 // Coinbase (mining-reward) UTXOs cannot be spent until this many DAA have passed since they were
 // mined — the node rejects an immature-coinbase spend. Matches the official desktop wallet (1000).
 export const COINBASE_MATURITY = 1000n;
@@ -28,6 +29,10 @@ export interface SpendRequest {
   networkId: string; // e.g. "mainnet"
   /** Extra priority fee added on top of the enforced minimum. */
   extraFeeSompi?: bigint;
+  /** Height the fee rule is read at; unknown = the 0.3 KRX floor. */
+  currentDaaScore?: bigint;
+  /** Fee shown to the user: a higher one is refused. */
+  maxFeeSompi?: bigint;
 }
 
 export interface SignedSpend {
@@ -49,23 +54,42 @@ function toEntry(u: Utxo): any {
   };
 }
 
-/**
- * Build + sign a spend offline. Mirrors the desktop synchronous path:
- *   1. take the largest-first UTXOs (cap MAX_TX_INPUTS),
- *   2. size the tx to measure the mass-based fee, floor it at KERYX_MIN_FEE (+ extra),
- *   3. rebuild with fee deducted from change, sign locally, serialize to the broadcast body.
- * Throws on insufficient funds or if the chosen inputs can't cover the amount in a single tx.
- */
-export function signSpend(req: SpendRequest): SignedSpend {
+/** Mass-based fee of `build()` with the 0.3 KRX floor, or the network's fee from First Contact. */
+function networkFee(networkId: string, daa: bigint | undefined, inputs: number, outputs: number, build: () => unknown): bigint {
+  if (isH19Active(networkId, daa)) return transactionFeeSompi(networkId, daa, inputs, outputs);
+  const massFee = (kaspa.calculateTransactionFee(networkId, build() as any) ?? 0n) as bigint;
+  return massFee > KERYX_MIN_FEE ? massFee : KERYX_MIN_FEE;
+}
+
+// Smallest change output worth stopping at: below it the storage mass nears the standard limit.
+const MIN_CHANGE_SOMPI = 12_500_000n;
+
+/** Inputs and fee of a spend. From First Contact the fee grows with the inputs, so only the needed ones are taken. */
+export function planSpend(
+  req: Pick<SpendRequest, "utxos" | "amountSompi" | "destinationAddress" | "changeAddress" | "networkId" | "extraFeeSompi" | "currentDaaScore">
+): { used: Utxo[]; feeSompi: bigint } {
   const sorted = [...req.utxos].sort((a, b) =>
     a.amountSompi < b.amountSompi ? 1 : a.amountSompi > b.amountSompi ? -1 : 0
   );
-  const used = sorted.slice(0, MAX_TX_INPUTS);
+  let used = sorted.slice(0, MAX_TX_INPUTS);
   if (used.length === 0) throw new Error("No spendable UTXOs.");
-
-  const total = used.reduce((s, e) => s + e.amountSompi, 0n);
   const sent = req.amountSompi;
   if (sent <= 0n) throw new Error("Amount must be greater than zero.");
+  const extra = req.extraFeeSompi ?? 0n;
+
+  if (isH19Active(req.networkId, req.currentDaaScore)) {
+    let sum = 0n;
+    for (let n = 1; n <= used.length; n++) {
+      sum += used[n - 1].amountSompi;
+      const change = sum - sent - extra - transactionFeeSompi(req.networkId, req.currentDaaScore, n, 2);
+      if (change === 0n || change >= MIN_CHANGE_SOMPI) {
+        used = used.slice(0, n);
+        break;
+      }
+    }
+  }
+
+  const total = used.reduce((s, e) => s + e.amountSompi, 0n);
   if (sent > total) {
     if (sorted.length > used.length) {
       throw new Error(
@@ -75,6 +99,41 @@ export function signSpend(req: SpendRequest): SignedSpend {
     }
     throw new Error("Amount exceeds your spendable balance.");
   }
+  const fee = networkFee(req.networkId, req.currentDaaScore, used.length, 2, () =>
+    kaspa.createTransaction(
+      used.map(toEntry) as any,
+      [
+        { address: req.destinationAddress, amount: sent },
+        ...(total > sent ? [{ address: req.changeAddress, amount: total - sent }] : []),
+      ] as any,
+      0n
+    )
+  );
+  const rest = total - sent - extra;
+  // From First Contact a change too small for the node joins the fee.
+  if (
+    isH19Active(req.networkId, req.currentDaaScore) &&
+    rest - fee < MIN_CHANGE_SOMPI &&
+    rest >= transactionFeeSompi(req.networkId, req.currentDaaScore, used.length, 1)
+  ) {
+    return { used, feeSompi: rest + extra };
+  }
+  return { used, feeSompi: fee + extra };
+}
+
+/**
+ * Build + sign a spend offline. Mirrors the desktop synchronous path:
+ *   1. take the largest-first UTXOs (cap MAX_TX_INPUTS) and their network fee (`planSpend`),
+ *   2. build with fee deducted from change, sign locally, serialize to the broadcast body.
+ * Throws on insufficient funds or if the chosen inputs can't cover the amount in a single tx.
+ */
+export function signSpend(req: SpendRequest): SignedSpend {
+  const { used, feeSompi: fee } = planSpend(req);
+  if (req.maxFeeSompi !== undefined && fee > req.maxFeeSompi) {
+    throw new Error("The network fee went up since you reviewed this send. Review it again. Nothing has been sent.");
+  }
+  const total = used.reduce((s, e) => s + e.amountSompi, 0n);
+  const sent = req.amountSompi;
 
   const entries = used.map(toEntry);
   const build = (changeAmount: bigint) => {
@@ -86,17 +145,10 @@ export function signSpend(req: SpendRequest): SignedSpend {
     return kaspa.createTransaction(entries as any, outs as any, 0n);
   };
 
-  // 1) size the tx (change = everything not sent) to measure the minimum mass-based fee.
-  let tx = build(total - sent);
-  const massFee = (kaspa.calculateTransactionFee(req.networkId, tx) ?? 0n) as bigint;
-  const fee =
-    (massFee > KERYX_MIN_FEE ? massFee : KERYX_MIN_FEE) + (req.extraFeeSompi ?? 0n);
-
   const change = total - sent - fee;
   if (change < 0n) throw new Error("Amount + network fee exceeds your balance.");
 
-  // 2) rebuild with the fee deducted from change, then sign locally.
-  tx = build(change);
+  const tx = build(change);
   // Pass keys as HEX strings: the packaged wasm-bindgen build rejects PrivateKey instances here
   // ("Unable to cast PrivateKey") — same cross-realm quirk noted in the desktop wallet.
   const signers = req.keys.map((k) => (typeof k === "string" ? k : k.toString()));
@@ -176,8 +228,7 @@ export function signConsolidate(req: ConsolidateRequest): SignedSpend {
     kaspa.createTransaction(entries as any, [{ address: req.changeAddress, amount }] as any, 0n);
 
   let tx = build(total); // size for the mass-based fee
-  const massFee = (kaspa.calculateTransactionFee(req.networkId, tx) ?? 0n) as bigint;
-  const fee = (massFee > KERYX_MIN_FEE ? massFee : KERYX_MIN_FEE) + (req.extraFeeSompi ?? 0n);
+  const fee = networkFee(req.networkId, req.currentDaaScore, used.length, 1, () => tx) + (req.extraFeeSompi ?? 0n);
   const out = total - fee;
   if (out <= 0n) throw new Error("Your spendable balance is below the network fee — nothing to consolidate.");
 
@@ -214,6 +265,7 @@ export interface EscrowReclaimRequest {
   destinationAddress: string; // where reclaimed funds land (receive[0])
   networkId: string;
   extraFeeSompi?: bigint;
+  currentDaaScore?: bigint;
 }
 
 /** Build + sign a transaction that reclaims matured AiRequest escrow outputs back to the wallet. */
@@ -245,8 +297,7 @@ export function signEscrowReclaim(req: EscrowReclaimRequest): SignedSpend {
   };
 
   let tx = build(total);
-  const massFee = (kaspa.calculateTransactionFee(req.networkId, tx) ?? 0n) as bigint;
-  const fee = (massFee > KERYX_MIN_FEE ? massFee : KERYX_MIN_FEE) + (req.extraFeeSompi ?? 0n);
+  const fee = networkFee(req.networkId, req.currentDaaScore, req.escrows.length, 1, () => tx) + (req.extraFeeSompi ?? 0n);
   const out = total - fee;
   if (out <= 0n) throw new Error("Escrowed amount is below the network fee — nothing to reclaim.");
   tx = build(out);

@@ -12,7 +12,7 @@ import { MobileWallet } from "../wallet/mobileWallet";
 import type { AiAnswerState, AiRequestParams, AiRequestResult, AiResponseFound } from "../wallet/mobileWallet";
 import { fetchIpfsText } from "../ai/ipfs";
 import { saveOverviewCache, loadOverviewCache, clearOverviewCache } from "../walletCache";
-import { addAiHistory, type AiHistoryEntry } from "../ai/history";
+import { addAiHistory, updateAiHistory, type AiHistoryEntry } from "../ai/history";
 import { initDurable } from "../durable";
 import { openExternalUrl, openExplorerTx as explorerTxUrl } from "../externalLinks";
 import { addRecent } from "../addressBook";
@@ -57,14 +57,18 @@ interface AppCtx extends AppState {
   enableBiometric: (password: string) => Promise<void>;
   lock: () => void;
   refresh: (manual?: boolean) => Promise<void>;
-  send: (password: string, dest: string, amountSompi: bigint) => Promise<{ txId: string }>;
+  send: (password: string, dest: string, amountSompi: bigint, maxFeeSompi?: bigint) => Promise<{ txId: string }>;
+  minimumFee: () => Promise<bigint>;
+  quoteSendFee: (dest: string, amountSompi: bigint) => Promise<bigint>;
   reviewSend: typeof buildSendConfirmation;
   usd: (krx: number) => string | null;
   openTrade: () => Promise<void>;
   openLink: (url: string) => Promise<void>;
   openExplorerTx: (txId: string) => Promise<void>;
   donateAddress: string;
-  submitAi: (password: string, params: AiRequestParams) => Promise<AiRequestResult>;
+  krxRate: () => Promise<number | null>;
+  /** `meta` is stored with the request as soon as it is on the network. */
+  submitAi: (password: string, params: AiRequestParams, meta?: Partial<AiHistoryEntry>) => Promise<AiRequestResult>;
   escrowSummary: () => Promise<{ totalSompi: bigint; maturedSompi: bigint; count: number; maturedCount: number }>;
   reclaimEscrows: (password: string) => Promise<{ reclaimedSompi: bigint; txId: string | null; count: number; remaining: number }>;
   findAiResponse: (requestHash: string) => Promise<AiResponseFound | null>;
@@ -294,9 +298,9 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   );
 
   const send = useCallback(
-    async (password: string, dest: string, amountSompi: bigint) => {
+    async (password: string, dest: string, amountSompi: bigint, maxFeeSompi?: bigint) => {
       if (!wallet) throw new Error("Wallet not ready.");
-      const r = await wallet.send(password, dest, amountSompi);
+      const r = await wallet.send(password, dest, amountSompi, 0n, maxFeeSompi);
       addRecent(wallet.receiveAddress, dest);
       await refresh();
       return { txId: r.txId };
@@ -304,21 +308,44 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     [wallet, refresh]
   );
 
-  const submitAi = useCallback(
-    async (password: string, params: AiRequestParams) => {
+  const minimumFee = useCallback(async () => {
+    if (!wallet) throw new Error("Wallet not ready.");
+    return wallet.minimumFee();
+  }, [wallet]);
+
+  const quoteSendFee = useCallback(
+    async (dest: string, amountSompi: bigint) => {
       if (!wallet) throw new Error("Wallet not ready.");
-      const r = await wallet.submitAiRequest(password, params);
-      addAiHistory(wallet.receiveAddress, {
-        txId: r.txId,
-        requestHash: r.requestHash,
-        modelId: params.modelId,
-        prompt: typeof params.prompt === "string" ? params.prompt : "",
-        ts: Date.now(),
-        feeSompi: r.feeSompi.toString(),
-        seedHex: r.seedHex,
-        secretHex: r.secretHex,
-        recipients: r.recipients,
+      return wallet.quoteSendFee(dest, amountSompi);
+    },
+    [wallet]
+  );
+
+  const krxRate = useCallback(async () => (wallet ? wallet.krxRate() : null), [wallet]);
+
+  const submitAi = useCallback(
+    async (password: string, params: AiRequestParams, meta: Partial<AiHistoryEntry> = {}) => {
+      if (!wallet) throw new Error("Wallet not ready.");
+      const owner = wallet.receiveAddress;
+      const r = await wallet.submitAiRequest(password, {
+        ...params,
+        onBroadcast: (sent) =>
+          addAiHistory(owner, {
+            modelId: params.modelId,
+            prompt: typeof params.prompt === "string" ? params.prompt : "",
+            ts: Date.now(),
+            maxTokens: params.maxTokens,
+            ...meta,
+            txId: sent.txId,
+            requestHash: sent.requestHash,
+            conversationId: meta.conversationId ?? sent.txId,
+            feeSompi: sent.feeSompi.toString(),
+            seedHex: sent.seedHex,
+            secretHex: sent.secretHex,
+            recipients: sent.recipients,
+          }),
       });
+      if (r.error) updateAiHistory(owner, r.txId, { error: r.error });
       await refresh();
       return r;
     },
@@ -443,6 +470,9 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       await explorerTxUrl(txId);
     },
     donateAddress: runtime?.donateAddress ?? "",
+    minimumFee,
+    quoteSendFee,
+    krxRate,
     submitAi,
     escrowSummary,
     reclaimEscrows,

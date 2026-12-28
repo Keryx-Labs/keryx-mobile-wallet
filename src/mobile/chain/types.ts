@@ -159,8 +159,26 @@ export interface HolderRewardStatus {
   } | null;
 }
 
+/** KRX rate requests are priced at (`/krx-rate`), in 1e-10 USD per KRX. */
+export interface KrxRate {
+  /** False until the network has a rate. */
+  active: boolean;
+  rate: number;
+}
+
+/** Standing of an address on one tier. */
+export interface TierStanding {
+  tier: number;
+  consecutiveMisses: number;
+  suspendedUntilDaaScore: bigint | null;
+  lifetimeStrikes: number;
+}
+
 /** Service-ledger standing of a payout address (`/addresses/:a/service-strikes`). */
 export interface ServiceStanding {
+  /** Strikes and new suspensions are kept per tier; the fields below then carry the worst tier. */
+  perTier: boolean;
+  tiers: TierStanding[];
   consecutiveMisses: number;
   lifetimeStrikes: number;
   lastStrikeDaaScore: bigint | null;
@@ -174,6 +192,7 @@ export interface ChainProvider {
   readonly kind: "rest" | "direct" | "hybrid";
   /** Miners a private request can be sealed to. Gateway only. */
   getAiProviders?(): Promise<AiProviders>;
+  getKrxRate?(): Promise<KrxRate>;
   /** One request and its answers. Gateway only. */
   getInferenceResult?(txid: string): Promise<InferenceResult>;
   /** Mining status of a payout address. Gateway only. */

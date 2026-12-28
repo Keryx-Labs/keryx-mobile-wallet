@@ -108,6 +108,12 @@ export class RestGatewayProvider implements ChainProvider {
     return { virtualDaaScore: toBig(j.virtual_daa_score), cohort: list(j.cohort), window: list(j.window) };
   }
 
+  async getKrxRate(): Promise<import("./types").KrxRate> {
+    const j = await httpGetJson(this.url("/krx-rate"), this.isNative);
+    const rate = Number(j.rate ?? 0);
+    return { active: Boolean(j.active) && Number.isSafeInteger(rate) && rate > 0, rate };
+  }
+
   async getInferenceResult(txid: string): Promise<import("./types").InferenceResult> {
     const j = await httpGetJson(this.url(`/inference/${encodeURIComponent(txid)}`), this.isNative);
     const list = Array.isArray(j.sealed_responses) ? j.sealed_responses : [];
@@ -165,6 +171,13 @@ export class RestGatewayProvider implements ChainProvider {
     const j = await httpGetJson(this.url(`/addresses/${encodeURIComponent(address)}/service-strikes`), this.isNative);
     const burns = Array.isArray(j.pending_burns) ? j.pending_burns : [];
     return {
+      perTier: Boolean(j.per_tier),
+      tiers: (Array.isArray(j.tiers) ? j.tiers : []).map((t: any) => ({
+        tier: Number(t.tier ?? -1),
+        consecutiveMisses: Number(t.consecutive_misses ?? 0),
+        suspendedUntilDaaScore: t.suspended_until_daa_score != null ? toBig(t.suspended_until_daa_score) : null,
+        lifetimeStrikes: Number(t.lifetime_strikes ?? 0),
+      })),
       consecutiveMisses: Number(j.consecutive_misses ?? 0),
       lifetimeStrikes: Number(j.lifetime_strikes ?? 0),
       lastStrikeDaaScore: j.last_strike_daa_score != null ? toBig(j.last_strike_daa_score) : null,

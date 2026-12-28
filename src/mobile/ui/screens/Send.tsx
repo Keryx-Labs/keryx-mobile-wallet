@@ -1,12 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useApp } from "../WalletProvider";
 import { Button, Card, Field, formatKrx, krxToSompi } from "../kit";
 import { parseKeryxTarget } from "../../qr";
 import { QrScanner } from "./QrScanner";
 import { Recipients } from "./Recipients";
 import { saveContact } from "../../addressBook";
-
-const MIN_FEE = 30_000_000n; // 0.3 KRX display estimate (enforced by the signer)
 
 type Stage = "form" | "confirm" | "done";
 
@@ -23,7 +21,21 @@ export function Send({ onDone }: { onDone: () => void }) {
   const [saveLabel, setSaveLabel] = useState("");
   const [savedContact, setSavedContact] = useState(false);
 
-  const review = () => {
+  // Lowest network fee now, then the exact one of the reviewed send.
+  const [minFee, setMinFee] = useState<bigint | null>(null);
+  const [fee, setFee] = useState(0n);
+  useEffect(() => {
+    let alive = true;
+    app
+      .minimumFee()
+      .then((f) => alive && setMinFee(f))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [app.minimumFee]);
+
+  const review = async () => {
     setErr(null);
     let amountSompi: bigint;
     try {
@@ -31,15 +43,23 @@ export function Send({ onDone }: { onDone: () => void }) {
     } catch {
       return setErr("Enter a valid amount.");
     }
-    const r = app.reviewSend({
-      destAddress: dest,
-      amountSompi,
-      feeSompi: MIN_FEE,
-      availableSompi: app.balanceSompi,
-      addressPrefix: "keryx",
-    });
-    if (!r.ok) return setErr(r.error);
-    setStage("confirm");
+    const check = (feeSompi: bigint) =>
+      app.reviewSend({ destAddress: dest, amountSompi, feeSompi, availableSompi: app.balanceSompi, addressPrefix: "keryx" });
+    const first = check(minFee ?? 0n);
+    if (!first.ok) return setErr(first.error);
+    if (!app.wallet?.validateAddress(dest.trim())) return setErr("Invalid destination address.");
+    setBusy(true);
+    try {
+      const quoted = await app.quoteSendFee(dest.trim(), amountSompi);
+      const r = check(quoted);
+      if (!r.ok) return setErr(r.error);
+      setFee(quoted);
+      setStage("confirm");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const finish = (id: string) => {
@@ -52,7 +72,7 @@ export function Send({ onDone }: { onDone: () => void }) {
     setErr(null);
     setBusy(true);
     try {
-      const { txId } = await app.send("", dest.trim(), krxToSompi(amount));
+      const { txId } = await app.send("", dest.trim(), krxToSompi(amount), fee);
       finish(txId);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -100,9 +120,9 @@ export function Send({ onDone }: { onDone: () => void }) {
             </div>
             <Field label="Amount (KRX)" value={amount} onChange={setAmount} placeholder="0.0" />
             <div className="text-xs text-keryx-dim">
-              Available: {formatKrx(app.balanceSompi)} KRX · network fee ≈ {formatKrx(MIN_FEE)} KRX
+              Available: {formatKrx(app.balanceSompi)} KRX{minFee !== null ? ` · network fee from ${formatKrx(minFee)} KRX` : ""}
             </div>
-            <Button onClick={review}>Review</Button>
+            <Button onClick={review} disabled={busy}>{busy ? "Checking…" : "Review"}</Button>
           </div>
         </Card>
       )}
@@ -112,7 +132,7 @@ export function Send({ onDone }: { onDone: () => void }) {
           <div className="mb-3 font-semibold text-keryx-ink">Confirm — this is exactly what you sign</div>
           <Row k="To" v={dest} mono />
           <Row k="Amount" v={`${amount} KRX`} />
-          <Row k="Network fee" v={`≈ ${formatKrx(MIN_FEE)} KRX`} />
+          <Row k="Network fee" v={`${formatKrx(fee, 8)} KRX`} />
           <div className="mt-4 flex flex-col gap-2">
             <Button onClick={submit} disabled={busy}>
               {busy ? "Signing & broadcasting…" : "Sign & send"}

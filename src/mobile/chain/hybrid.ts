@@ -15,7 +15,7 @@ import type {
   Utxo,
 } from "./types";
 import { NodeRpc } from "./nodeRpc";
-import { AI_REQUEST_SUBNETWORK_ID } from "../ai/payload";
+import { AI_REQUEST_PART_SUBNETWORK_ID, AI_REQUEST_SUBNETWORK_ID } from "../ai/payload";
 import { NodeCandidate, selectHealthyNode } from "../nodes";
 
 const RETRY_AFTER_MS = 60_000;
@@ -132,7 +132,7 @@ export class HybridProvider implements ChainProvider {
 
   broadcast(tx: BroadcastTx): Promise<BroadcastResult> {
     // Inference requests keep going through the gateway, which enforces the operator's pauses.
-    if (tx.subnetwork_id.toLowerCase() === AI_REQUEST_SUBNETWORK_ID) return this.rest.broadcast(tx);
+    if ([AI_REQUEST_SUBNETWORK_ID, AI_REQUEST_PART_SUBNETWORK_ID].includes(tx.subnetwork_id.toLowerCase())) return this.rest.broadcast(tx);
     return this.viaNode((n) => n.submit(tx), () => this.rest.broadcast(tx));
   }
 
@@ -155,6 +155,11 @@ export class HybridProvider implements ChainProvider {
   getAiProviders(): Promise<import("./types").AiProviders> {
     if (!this.rest.getAiProviders) return Promise.reject(new Error("The gateway does not list AI providers."));
     return this.rest.getAiProviders();
+  }
+
+  getKrxRate(): Promise<import("./types").KrxRate> {
+    if (!this.rest.getKrxRate) return Promise.reject(new Error("The gateway does not serve the KRX rate."));
+    return this.rest.getKrxRate();
   }
 
   getInferenceResult(txid: string): Promise<import("./types").InferenceResult> {

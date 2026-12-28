@@ -53,7 +53,7 @@ export function createChainProvider(
 export { RestGatewayProvider, DEFAULT_GATEWAY } from "./restGateway";
 export { HybridProvider } from "./hybrid";
 export type { NodeStatus } from "./hybrid";
-export { signSpend, signConsolidate, consolidateInfo, signEscrowReclaim, MAX_TX_INPUTS, KERYX_MIN_FEE, COINBASE_MATURITY } from "./signer";
+export { signSpend, planSpend, signConsolidate, consolidateInfo, signEscrowReclaim, MAX_TX_INPUTS, KERYX_MIN_FEE, COINBASE_MATURITY } from "./signer";
 export type { SpendRequest, SignedSpend, ConsolidateRequest, ConsolidateInfo, EscrowUtxo, EscrowReclaimRequest } from "./signer";
 export { buildBroadcastBody, stringifyBroadcast, splitScriptPublicKey } from "./broadcast";
 export type { BroadcastTx, BroadcastInput, BroadcastOutput, SerializableTx } from "./broadcast";
@@ -74,4 +74,6 @@ export type {
   InferenceResult,
   HolderRewardStatus,
   ServiceStanding,
+  TierStanding,
+  KrxRate,
 } from "./types";
