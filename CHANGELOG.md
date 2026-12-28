@@ -2,6 +2,24 @@
 
 All notable changes to the mobile app. Format loosely follows Keep a Changelog.
 
+## [Unreleased] — First Contact (DAA 189,350,000)
+
+### Added
+- **Nine-tier lineup** with Cerno-27B (decisions) and Qwen4-35B-A3B, a 64k-token context and answers
+  of up to 4,096 tokens. Conversations go on with the new version of their model.
+- **Dollar prices** paid at the network's KRX rate, shown before sending; the app asks before paying more.
+- **Long decisions** sent in parts, and compressed answers.
+- **Mining:** holder brackets up to 240 days, strikes and suspensions per tier.
+
+### Changed
+- **Network fee** of 0.003 KRX, or more for a transaction with many coins. The send screen shows the
+  exact fee before signing.
+- Keryx facts and the embedded whitepaper are up to date.
+
+### Fixed
+- Plain numbers no longer trigger the content filter.
+- Questions about Keryx carry more facts.
+
 ## [1.2.0] — 2026-12-08 (H18 models, decisions)
 
 ### Added

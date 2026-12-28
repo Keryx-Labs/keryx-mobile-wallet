@@ -239,8 +239,8 @@ serializes u64 fields as **bare integer literals** so sompi values above 2^53 ar
 ### 6.4 Local signing (unchanged crypto)
 
 `src/mobile/chain/signer.ts#signSpend()` reuses the **exact** synchronous SDK primitives the desktop
-wallet proved out — `createTransaction` → `calculateTransactionFee` (floored at the 0.3 KRX Keryx
-minimum) → `signTransaction` — to build and sign entirely on-device, then emits the broadcast body.
+wallet proved out — `createTransaction` → `calculateTransactionFee` (floored at the Keryx
+minimum: 0.3 KRX, 0.003 KRX or the mass fee from First Contact) → `signTransaction` — to build and sign entirely on-device, then emits the broadcast body.
 No cryptography is re-implemented; the network layer only ever receives the finished signed tx. This
 whole path is covered by a real-WASM test (`tests/signerBroadcast.test.ts`).
 
