@@ -9,6 +9,7 @@ import {
   holderKeepBps,
   nextHolderBracket,
   miningSummary,
+  ratioThresholds,
   RATIO_REWARD_WINDOW_DAA,
 } from "../src/mobile/mining";
 import type { Utxo } from "../src/mobile/chain";
@@ -50,6 +51,16 @@ describe("holder keep-rate brackets (V3)", () => {
     expect(at20?.keepBps).toBe(3000);
     expect(at20?.needBalanceSompi).toBe(30_000n);
     expect(nextHolderBracket(120_000n, prod)).toBeNull(); // already 100%
+  });
+});
+
+describe("holder keep-rate brackets from First Contact", () => {
+  it("reaches the same rates at twice the holding, 100 % at 240×", () => {
+    expect(ratioThresholds(240)).toEqual([0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240]);
+    expect(ratioThresholds()).toEqual([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    expect(holderKeepBps(12_000n, 100n, 240)).toBe(6000);
+    expect(holderKeepBps(24_000n, 100n, 240)).toBe(10000);
+    expect(nextHolderBracket(12_000n, 100n, 240)).toEqual({ keepBps: 7000, needBalanceSompi: 14_000n });
   });
 });
 

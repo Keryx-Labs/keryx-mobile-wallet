@@ -4,17 +4,16 @@ import { Card, Toast, copy } from "../kit";
 import { formatKrx } from "../format";
 import { ConsolidateRow } from "./ConsolidateRow";
 import { Consolidate } from "./Consolidate";
-import { RATIO_REWARD_BPS_V3, RATIO_REWARD_THRESHOLDS_V3 } from "../../mining";
-import type { HolderRewardStatus, ServiceStanding } from "../../chain";
+import { RATIO_REWARD_BPS_V3, ratioThresholds } from "../../mining";
+import type { HolderRewardStatus, ServiceStanding, TierStanding } from "../../chain";
+import { h19ActivationDaa, lineupAt, type TierModel } from "../../ai/lineup";
 
 // Every figure comes from the node through the gateway (holder-reward, service-strikes,
 // inferences-served); nothing here is estimated on the device.
 
 const POLL_MS = 60_000;
-// Tier-reward schedule (node `TIER_REWARD_BPS_H6`) and the H14 lineup, for the tier mix only.
-const TIER_BPS = [6_000, 7_000, 8_000, 9_000, 10_000];
-const TIER_LABELS = ["Qwen3.5-9B", "GLM-4-9B", "Gemma-4-12B", "Qwen3.8-27B", "Kimi-48B"];
-const LADDER_HELD = ["< 10 days", "10 days", "20 days", "1 month", "40 days", "50 days", "2 months", "70 days", "80 days", "3 months", "100 days", "110 days", "4 months"];
+const SUSPENDED_AT = 3;
+const heldLabel = (days: number) => (days % 30 ? `${days} days` : days === 30 ? "1 month" : `${days / 30} months`);
 const DAA_PER_HOUR = 36_000n;
 
 const pct = (bps: number) => `${Math.round(bps) / 100}%`;
@@ -25,10 +24,10 @@ function share(part: bigint, whole: bigint): number {
 }
 
 /** Tier bracket weighted by how much of the production came from each tier, in bps. */
-function weightedTierBps(tierBase: bigint[]): number | null {
+function weightedTierBps(tierBase: bigint[], lineup: readonly TierModel[]): number | null {
   const total = tierBase.reduce((n, v) => n + v, 0n);
   if (total === 0n) return null;
-  const sum = tierBase.reduce((n, v, i) => n + v * BigInt(TIER_BPS[i] ?? 0), 0n);
+  const sum = tierBase.reduce((n, v, i) => n + v * BigInt(Math.round((lineup[i]?.reward ?? 0) * 100)), 0n);
   return Number(sum / total);
 }
 
@@ -42,10 +41,11 @@ function Row({ k, v, tone }: { k: string; v: string; tone?: "good" | "warn" | "b
   );
 }
 
-function Ladder({ currentBps, nextBps }: { currentBps: number; nextBps?: number }) {
+function Ladder({ currentBps, nextBps, fullRatio }: { currentBps: number; nextBps?: number; fullRatio: number }) {
+  const thresholds = ratioThresholds(fullRatio);
   return (
     <div className="flex flex-col">
-      {RATIO_REWARD_THRESHOLDS_V3.map((ratio, i) => {
+      {thresholds.map((ratio, i) => {
         const bps = RATIO_REWARD_BPS_V3[i];
         const current = bps === currentBps;
         const next = bps === nextBps;
@@ -57,10 +57,10 @@ function Ladder({ currentBps, nextBps }: { currentBps: number; nextBps?: number 
             }`}
           >
             <span className={`w-14 shrink-0 ${current ? "text-keryx-bright" : "text-keryx-text"}`}>
-              {ratio === 0 ? "< 10×" : `≥ ${ratio}×`}
+              {ratio === 0 ? `< ${thresholds[1]}×` : `≥ ${ratio}×`}
             </span>
             <span className="w-20 shrink-0 text-keryx-dim">
-              {LADDER_HELD[i]}
+              {ratio === 0 ? `< ${heldLabel(thresholds[1])}` : heldLabel(ratio)}
               {current && <span className="ml-1 text-keryx-bright">◀</span>}
               {next && <span className="ml-1 text-keryx-mid">next</span>}
             </span>
@@ -122,14 +122,26 @@ export function Mining() {
   }
 
   const inc = holder?.income ?? null;
-  const tierBps = inc ? weightedTierBps(inc.tierBaseSompi) : null;
+  // Lineup at the gateway's tip, for the tier mix only.
+  const tip = standing ? Number(standing.virtualDaaScore) : null;
+  const lineup = lineupAt("mainnet", tip);
+  // Until a full window has passed since First Contact, the mix adds up tiers of two lineups.
+  const gate = h19ActivationDaa("mainnet")!;
+  const mixed = tip !== null && tip >= gate && tip < gate + (inc?.windowDaa || 864_000);
+  const tierBps = inc && !mixed ? weightedTierBps(inc.tierBaseSompi, lineup) : null;
   const keptBps = inc ? share(inc.paidSompi, inc.baseSompi) : null;
   const progress =
     holder?.next && holder.next.targetBalanceSompi > 0n ? Math.min(100, share(holder.balanceSompi, holder.next.targetBalanceSompi) / 100) : 100;
-  const suspendedHours =
-    standing?.suspendedUntilDaaScore != null && standing.suspendedUntilDaaScore > standing.virtualDaaScore
-      ? Number((standing.suspendedUntilDaaScore - standing.virtualDaaScore) / DAA_PER_HOUR) + 1
-      : null;
+  const hoursLeft = (until: bigint | null) =>
+    standing && until !== null && until > standing.virtualDaaScore ? Number((until - standing.virtualDaaScore) / DAA_PER_HOUR) + 1 : null;
+  const suspendedHours = standing ? hoursLeft(standing.suspendedUntilDaaScore) : null;
+  // A suspension from before strikes were kept per tier covers every tier.
+  const everywhere = standing?.tiers.some((t) => hoursLeft(t.suspendedUntilDaaScore) !== null) ? null : suspendedHours;
+  const tierStanding = (t: TierStanding): { v: string; tone: "good" | "warn" | "bad" } => {
+    const hours = hoursLeft(t.suspendedUntilDaaScore) ?? everywhere;
+    if (hours !== null) return { v: `suspended, ~${hours} h left`, tone: "bad" };
+    return t.consecutiveMisses > 0 ? { v: `${t.consecutiveMisses} of ${SUSPENDED_AT} strikes`, tone: "warn" } : { v: "serving", tone: "good" };
+  };
 
   return (
     <div className="mx-auto flex max-w-lg flex-col gap-4 px-4 py-5 pb-28">
@@ -175,7 +187,7 @@ export function Mining() {
           </button>
           {showLadder && (
             <div className="mt-2">
-              <Ladder currentBps={holder.bracketBps} nextBps={holder.next?.bps} />
+              <Ladder currentBps={holder.bracketBps} nextBps={holder.next?.bps} fullRatio={holder.fullBracketRatio} />
             </div>
           )}
         </Card>
@@ -191,12 +203,12 @@ export function Mining() {
           {keptBps !== null && <Row k="Kept of the base reward" v={pct(keptBps)} />}
           {tierBps !== null && <Row k="Model-tier bracket" v={pct(tierBps)} />}
           <Row k="Blocks paid" v={inc.chainBlocks.toLocaleString("en-US")} />
-          {inc.baseSompi > 0n && (
+          {inc.baseSompi > 0n && !mixed && (
             <div className="mt-2 flex flex-col gap-1">
               {inc.tierBaseSompi.map((v, i) =>
                 v > 0n ? (
                   <div key={i} className="flex items-center gap-2 text-xs text-keryx-dim">
-                    <span className="w-28 shrink-0">{TIER_LABELS[i] ?? `tier ${i}`}</span>
+                    <span className="w-28 shrink-0 truncate">{lineup[i]?.model ?? `tier ${i}`}</span>
                     <span className="h-1.5 flex-1 overflow-hidden rounded-sm bg-keryx-green/[0.06]">
                       <span className="block h-full bg-keryx-dim/70" style={{ width: `${share(v, inc.baseSompi) / 100}%` }} />
                     </span>
@@ -215,12 +227,16 @@ export function Mining() {
           {served && <Row k="Inferences answered" v={served.answered.toLocaleString("en-US")} />}
           {standing && (
             <>
-              {suspendedHours !== null && <Row k="Suspended" v={`~${suspendedHours} h left · whole miner cut burned`} tone="bad" />}
-              <Row
-                k="Consecutive misses"
-                v={String(standing.consecutiveMisses)}
-                tone={standing.consecutiveMisses > 0 ? "warn" : "good"}
-              />
+              {(standing.perTier ? everywhere : suspendedHours) !== null && <Row k="Suspended" v={`~${suspendedHours} h left · whole miner cut burned`} tone="bad" />}
+              {standing.perTier ? (
+                standing.tiers.map((t) => <Row key={t.tier} k={`T${t.tier} · ${lineup[t.tier]?.model ?? "?"}`} {...tierStanding(t)} />)
+              ) : (
+                <Row
+                  k="Consecutive misses"
+                  v={String(standing.consecutiveMisses)}
+                  tone={standing.consecutiveMisses > 0 ? "warn" : "good"}
+                />
+              )}
               {standing.pendingBurnCount > 0 && (
                 <Row k="Escrow forfeited (pending)" v={`${krx(standing.pendingBurnSompi)} KRX`} tone="bad" />
               )}
