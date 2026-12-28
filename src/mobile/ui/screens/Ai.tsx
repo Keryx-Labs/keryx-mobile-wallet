@@ -2,18 +2,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../WalletProvider";
 import { Markdown } from "../Markdown";
 import { Button, Card, Toast, copy } from "../kit";
-import { AI_MODELS, modelById, modelsAt } from "../../ai/models";
+import { AI_MODELS, currentModel, modelById, modelsAt, type AiModel } from "../../ai/models";
 import { EscrowBanner } from "./EscrowBanner";
-import { MIN_AI_REQUEST_PRIORITY_FEE } from "../../ai/payload";
+import {
+  answerCapFor,
+  firstContactAt,
+  flatPrice,
+  maxTokensFor,
+  priceAtRate,
+  promptBudgetFor,
+  promptTokensFor,
+  totalOf,
+  type RequestPrice,
+} from "../../ai/pricing";
+import { announcedTokens } from "../../ai/lineup";
 import { formatKrx, krxNumber } from "../format";
 import { ensureNotifPermission, notifyAiAnswer } from "../../notifications";
 import { loadAiHistory, clearAiHistory, updateAiHistory, type AiHistoryEntry } from "../../ai/history";
 import { majorityAnswer } from "../../ai/answers";
 import type { AiProviders } from "../../chain";
-import { buildChatPrompt, looksTruncated, normalizeTicker, type Exchange } from "../../ai/prompt";
+import { buildChatPrompt, looksTruncated, quoteChatPrompt, normalizeTicker, type Exchange } from "../../ai/prompt";
 import { gatewayFactsApi, toFactsProviders } from "../../ai/factsApi";
 import { admitsNoKnowledge, loadWebMode, saveWebMode, type WebMode } from "../../ai/webSearch";
-import { encodeDecisionRequest, parseOptions, type DecisionKind } from "../../ai/decision";
+import { encodeDecisionRequest, MAX_DECISION_OPTIONS, parseOptions, type DecisionKind } from "../../ai/decision";
 import { BLOCKED_MINOR_MESSAGE, isBlockedMinorSexual } from "../../ai/contentGuard";
 
 type Stage = "compose" | "submitted" | "answered";
@@ -30,17 +41,14 @@ const PENDING_TIMEOUT_MS = 15 * 60 * 1000;
 const LEGACY_POLL_MS = 12_000;
 const LEGACY_MAX_POLLS = 30;
 
-// Same bounds as the website chat: context each tier's engine holds, and the answer cap next to it.
-const CONTEXT_TOKENS = 32_768;
-const FLAT_CAP_TOKENS = 2_048;
-const CONTEXT_MARGIN_TOKENS = 512;
-const BYTES_PER_TOKEN = 3;
-const PROMPT_BUDGET_BYTES = (CONTEXT_TOKENS - FLAT_CAP_TOKENS - CONTEXT_MARGIN_TOKENS) * BYTES_PER_TOKEN;
-const QUESTION_MAX_BYTES = PROMPT_BUDGET_BYTES - 1_024;
-
 const byteLength = (s: string) => new TextEncoder().encode(s).length;
-const maxTokensFor = (promptBytes: number) =>
-  Math.max(256, Math.min(FLAT_CAP_TOKENS, CONTEXT_TOKENS - Math.ceil(promptBytes / BYTES_PER_TOKEN) - 128));
+const questionMaxFor = (model: AiModel, h19: boolean) => promptBudgetFor(model, h19) - 1_024;
+/** A price, never shown below what is paid. */
+const formatPrice = (sompi: bigint) => formatKrx(((sompi + 9_999n) / 10_000n) * 10_000n);
+
+/** Earlier exchanges a message carries. */
+const historyOf = (thread: AiHistoryEntry[]): Exchange[] =>
+  thread.filter((e) => e.answer && !isLocked(e) && !e.decision).map((e) => ({ question: e.prompt, answer: e.answer as string }));
 
 function timeAgo(ts: number): string {
   const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -123,8 +131,25 @@ export function Ai() {
     };
   }, [app.aiProviders]);
 
-  // The lineup the node enforces at the current DAA.
+  // The lineup and the price the node enforces at the current DAA.
   const daa = providers?.virtualDaaScore;
+  const h19 = firstContactAt(daa);
+  const [rate, setRate] = useState<number | null>(null);
+  useEffect(() => {
+    if (!h19) return;
+    let alive = true;
+    const load = () =>
+      app
+        .krxRate()
+        .then((v) => alive && setRate(v))
+        .catch(() => {});
+    void load();
+    const id = setInterval(load, PROVIDERS_REFRESH_MS);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [h19, app.krxRate]);
   const models = useMemo(() => modelsAt(daa), [daa]);
 
   // Until the user picks one, follow the largest model that has miners.
@@ -138,15 +163,55 @@ export function Ai() {
   const [decisionState, setDecisionState] = useState("");
   const [decisionOptions, setDecisionOptions] = useState("");
 
-  const model = models.find((m) => m.id === modelId) ?? models[0] ?? AI_MODELS[0];
+  const model = currentModel(models, modelId) ?? models[0];
   const miners = minersFor(providers, model.id);
   const promptBytes = byteLength(prompt);
-  const tooLong = promptBytes > QUESTION_MAX_BYTES;
-  const optionsReady = !model.decision || decisionKind === "yesno" || parseOptions(decisionKind, decisionOptions).length >= 2;
-  const totalSompi = model.flatRewardSompi + MIN_AI_REQUEST_PRIORITY_FEE;
-  const totalUsd = app.usd(krxNumber(totalSompi));
-  const totalSompiFor = (id: string) =>
-    (models.find((m) => m.id === id)?.flatRewardSompi ?? model.flatRewardSompi) + MIN_AI_REQUEST_PRIORITY_FEE;
+  const questionMax = questionMaxFor(model, h19);
+  const tooLong = promptBytes > questionMax;
+  const options = parseOptions(decisionKind, decisionOptions);
+  const optionsReady = !model.decision || decisionKind === "yesno" || options.length >= 2;
+
+  /** Price of a chat message, with the facts and web blocks at their largest; null while it is unknown. */
+  const chatPrice = (m: AiModel, draft: string, thread: AiHistoryEntry[] = [], opts: { continuing?: boolean; retryWeb?: boolean } = {}): RequestPrice | null => {
+    if (!h19) return flatPrice(m);
+    if (rate === null || m.spec.usdPerKtok === undefined) return null;
+    const { bytes, tokens } = quoteChatPrompt({
+      draft,
+      history: historyOf(opts.retryWeb ? thread.slice(0, -1) : thread),
+      budgetBytes: promptBudgetFor(m, true),
+      webMode,
+      ...opts,
+    });
+    return priceAtRate(m, bytes, announcedTokens(m.spec, tokens, answerCapFor(true)), answerCapFor(true), rate);
+  };
+  const encodeDecision = (question: string) =>
+    encodeDecisionRequest({
+      kind: decisionKind,
+      state: decisionState.trim(),
+      instructions: question.trim(),
+      // Options still to be typed count as one blank.
+      options: options.length > 0 ? options.slice(0, MAX_DECISION_OPTIONS) : [{ key: "", description: "" }],
+    });
+  const decisionPrice = (m: AiModel, question: string): RequestPrice | null => {
+    if (!h19) return flatPrice(m);
+    if (rate === null || m.spec.usdPerKtok === undefined) return null;
+    const encoded = encodeDecision(question);
+    return priceAtRate(m, encoded.length, promptTokensFor(m, encoded, 0), 0, rate);
+  };
+  const price = useMemo(
+    () => (model.decision ? decisionPrice(model, prompt) : chatPrice(model, prompt)),
+    [model, prompt, webMode, h19, rate, decisionKind, decisionState, decisionOptions]
+  );
+  const total = price && totalOf(price);
+  const totalUsd = total !== null ? app.usd(krxNumber(total)) : null;
+  const upTo = h19 && !model.decision ? "up to " : "";
+  const thread = active ? threadMessages(history, threadOf(active)) : [];
+  const threadModel = active ? currentModel(models, active.modelId) : undefined;
+  const threadPrice = (draft: string, opts: { continuing?: boolean; retryWeb?: boolean } = {}) => {
+    const p = threadModel && !threadModel.decision ? chatPrice(threadModel, draft, thread, opts) : null;
+    return p ? `${h19 ? "up to " : ""}${formatPrice(totalOf(p))} KRX` : "…";
+  };
+  const followUpPrice = useMemo(() => threadPrice(followUp), [active, history, followUp, webMode, h19, rate, models]);
 
   const [showWarn, setShowWarn] = useState<boolean>(() => {
     try {
@@ -185,32 +250,33 @@ export function Ai() {
     // Asking again with the web replaces the last exchange: it stays out of the context.
     const thread = opts.retryWeb ? (opts.thread ?? []).slice(0, -1) : opts.thread ?? [];
     const last = opts.retryWeb ? opts.thread?.[opts.thread.length - 1] : thread[thread.length - 1];
-    const msgModel = last ? models.find((m) => m.id === last.modelId) ?? modelById(last.modelId) ?? model : model;
+    const msgModel = last ? currentModel(models, last.modelId) ?? modelById(last.modelId) ?? model : model;
     const text = opts.draft.trim();
     if (!opts.continuing && !text) return setErr("Enter a prompt.");
-    const decision = msgModel.decision && !opts.continuing ? { kind: decisionKind, options: parseOptions(decisionKind, decisionOptions) } : undefined;
+    const decision = msgModel.decision && !opts.continuing ? { kind: decisionKind, options } : undefined;
+    if (decision && options.length > MAX_DECISION_OPTIONS) return setErr(`A decision takes at most ${MAX_DECISION_OPTIONS} options.`);
     const guarded = decision ? [text, decisionState, ...decision.options.flatMap((o) => [o.key, o.description])].join("\n") : text;
     if (isBlockedMinorSexual(guarded, thread.slice(-3).map((e) => e.prompt))) return setErr(BLOCKED_MINOR_MESSAGE);
-    if (byteLength(text) > QUESTION_MAX_BYTES)
-      return setErr(`This message is too long for ${msgModel.name}: ${byteLength(text)} bytes, about ${QUESTION_MAX_BYTES} fit.`);
+    const max = questionMaxFor(msgModel, h19);
+    if (byteLength(text) > max) return setErr(`This message is too long for ${msgModel.name}: ${byteLength(text)} bytes, about ${max} fit.`);
     if (minersFor(providers, msgModel.id) === 0) return setErr(`No miner is serving ${msgModel.name} right now. Nothing has been sent.`);
+    const shown = decision ? decisionPrice(msgModel, text) : chatPrice(msgModel, text, opts.thread, { continuing: opts.continuing, retryWeb: opts.retryWeb });
+    if (!shown) return setErr("The network has no KRX rate yet. Try again in a moment. Nothing has been sent.");
+    const shownCostSompi = totalOf(shown);
     setBusy(true);
     try {
       // A decision carries its encoded request alone: no history, no facts, no web.
       const built = decision
-        ? { question: text, prompt: "", sources: undefined, webError: undefined }
+        ? { question: text, prompt: "", sources: undefined, webError: undefined, shrink: undefined }
         : await (async () => {
-            const history: Exchange[] = thread
-              .filter((e) => e.answer && !isLocked(e) && !e.decision)
-              .map((e) => ({ question: e.prompt, answer: e.answer as string }));
             const previous = thread.filter((e) => !e.decision).slice(-1)[0];
             setStatus(webMode !== "off" || opts.retryWeb ? "Preparing the request…" : "");
             return buildChatPrompt({
               draft: text,
-              history,
+              history: historyOf(thread),
               continuing: opts.continuing,
               retryWeb: opts.retryWeb,
-              budgetBytes: PROMPT_BUDGET_BYTES,
+              budgetBytes: promptBudgetFor(msgModel, h19),
               webMode,
               lastQuestion: previous?.prompt,
               facts: facts.current,
@@ -218,38 +284,40 @@ export function Ai() {
             });
           })();
       if (built.webError) setErr(`Web search skipped: ${built.webError}`);
-      const maxTokens = decision ? 0 : maxTokensFor(byteLength(built.prompt));
-      const prompt = decision
-        ? encodeDecisionRequest({ kind: decision.kind, state: decisionState.trim(), instructions: text, options: decision.options })
-        : built.prompt;
-      const params = { modelId: msgModel.id, prompt, maxTokens, rewardSompi: msgModel.flatRewardSompi };
-      const r = await app.submitAi("", params);
+      const maxTokens = decision ? 0 : maxTokensFor(msgModel, h19, byteLength(built.prompt));
+      const meta = { prompt: built.question, conversationId: last ? threadOf(last) : undefined, sources: built.sources, decision };
+      const r = await app.submitAi(
+        "",
+        {
+          modelId: msgModel.id,
+          prompt: decision ? encodeDecision(text) : built.prompt,
+          maxTokens,
+          rewardSompi: msgModel.flatRewardSompi,
+          shownCostSompi,
+          confirmCost: (cost) =>
+            window.confirm(`This request costs ${formatPrice(cost)} KRX, more than the ${formatPrice(shownCostSompi)} KRX shown. Send it?`),
+          shrink: built.shrink,
+        },
+        meta
+      );
       const entry: AiHistoryEntry = {
+        ...meta,
         txId: r.txId,
         requestHash: r.requestHash,
         modelId: msgModel.id,
-        prompt: built.question,
         ts: Date.now(),
         feeSompi: r.feeSompi.toString(),
         seedHex: r.seedHex,
         secretHex: r.secretHex,
         recipients: r.recipients,
-        conversationId: last ? threadOf(last) : r.txId,
+        conversationId: meta.conversationId ?? r.txId,
         maxTokens,
-        sources: built.sources,
-        decision,
+        error: r.error,
       };
-      updateAiHistory(app.receiveAddress, r.txId, {
-        prompt: entry.prompt,
-        conversationId: entry.conversationId,
-        maxTokens,
-        sources: built.sources,
-        decision,
-      });
       setActive(entry);
       firstAnswerAt.current = null;
       setAnswer(null);
-      setStatus(`Request sealed to ${r.recipients} miner${r.recipients === 1 ? "" : "s"} and sent. Waiting for an answer…`);
+      setStatus(r.error ?? `Request sealed to ${r.recipients} miner${r.recipients === 1 ? "" : "s"} and sent. Waiting for an answer…`);
       setStage("submitted");
       opts.onSent?.();
       void ensureNotifPermission(app.runtime?.native ?? false);
@@ -332,7 +400,7 @@ export function Ai() {
   }, [active, checkSealed, checkLegacy]);
 
   useEffect(() => {
-    if (stage !== "submitted" || !active || isLocked(active)) return;
+    if (stage !== "submitted" || !active || isLocked(active) || active.error) return;
     let alive = true;
     const sealed = !!active.secretHex;
     const tick = async () => {
@@ -364,7 +432,7 @@ export function Ai() {
       return;
     }
     setAnswer(null);
-    setStatus(isLocked(h) ? "Restored from the chain. Unlock your requests to read it." : "Loading result…");
+    setStatus(isLocked(h) ? "Restored from the chain. Unlock your requests to read it." : h.error ?? "Loading result…");
     setStage("submitted");
   };
 
@@ -433,8 +501,11 @@ export function Ai() {
       {showWarn && (
         <div className="relative rounded bg-keryx-warn/10 px-4 py-3 pr-9 text-sm text-keryx-warn">
           Your request is sealed end to end: only the miners serving the model can read it, and the answer comes back
-          sealed to you. Each request pays real KRX: the fixed price of the model goes to the miner that answers, and a{" "}
-          {formatKrx(MIN_AI_REQUEST_PRIORITY_FEE)} KRX priority fee is burned. Neither is refundable.
+          sealed to you. Each request pays real KRX:{" "}
+          {h19
+            ? "its price follows the model and the length of the request, 90 % goes to the miner that answers and 10 % is burned."
+            : `the fixed price of the model goes to the miner that answers, and a ${formatKrx(flatPrice(model).feeSompi)} KRX priority fee is burned.`}{" "}
+          Neither is refundable.
           <button
             aria-label="Dismiss notice"
             onClick={hideWarn}
@@ -453,7 +524,7 @@ export function Ai() {
             <div className="mb-2 font-semibold text-keryx-ink">Model</div>
             <div className="flex flex-col gap-2">
               {models.map((m) => {
-                const on = m.id === modelId;
+                const on = m.id === model.id;
                 const n = minersFor(providers, m.id);
                 return (
                   <button
@@ -472,7 +543,9 @@ export function Ai() {
                         {n === null ? "…" : n === 0 ? "no miner right now" : `${n} miner${n === 1 ? "" : "s"}`}
                       </div>
                     </div>
-                    <div className="text-right text-xs text-keryx-dim">{formatKrx(m.flatRewardSompi)} KRX</div>
+                    <div className="text-right text-xs text-keryx-dim">
+                      {h19 ? (rate === null ? "…" : `from ${formatPrice(totalOf(priceAtRate(m, 0, 0, m.decision ? 0 : answerCapFor(true), rate)))} KRX`) : `${formatKrx(m.flatRewardSompi)} KRX`}
+                    </div>
                   </button>
                 );
               })}
@@ -538,7 +611,7 @@ export function Ai() {
             )}
             {tooLong && (
               <div className="mt-2 text-xs text-keryx-error">
-                {promptBytes} bytes: too long for this model (about {QUESTION_MAX_BYTES} fit).
+                {promptBytes} bytes: too long for this model (about {questionMax} fit).
               </div>
             )}
           </Card>
@@ -570,16 +643,16 @@ export function Ai() {
             <div className="flex items-center justify-between">
               <span className="text-keryx-dim">Total cost</span>
               <span className="font-semibold text-keryx-ink">
-                {formatKrx(totalSompi)} KRX{totalUsd ? ` · ${totalUsd}` : ""}
+                {total === null ? "…" : `${upTo}${formatPrice(total)} KRX`}{totalUsd ? ` · ${totalUsd}` : ""}
               </span>
             </div>
             <div className="mt-1 text-xs text-keryx-dim">
-              {formatKrx(model.flatRewardSompi)} KRX to the miner + {formatKrx(MIN_AI_REQUEST_PRIORITY_FEE)} KRX priority fee
+              {price ? `${formatPrice(price.rewardSompi)} KRX to the miner + ${formatPrice(price.feeSompi)} KRX ${h19 ? "burned" : "priority fee"}` : "Waiting for the network's KRX rate."}
             </div>
             <div className="mt-3">
               <Button
                 onClick={submit}
-                disabled={busy || !prompt.trim() || tooLong || miners === 0 || !optionsReady}
+                disabled={busy || !prompt.trim() || tooLong || miners === 0 || !optionsReady || !price}
               >
                 {busy ? "Sealing and sending…" : "Send request"}
               </Button>
@@ -629,7 +702,7 @@ export function Ai() {
 
       {stage !== "compose" && active && (
         <>
-          {threadMessages(history, threadOf(active))
+          {thread
             .filter((e) => e.txId !== active.txId && e.ts < active.ts)
             .map((e) => (
               <Card key={e.txId}>
@@ -647,7 +720,7 @@ export function Ai() {
               <div className="mb-2 whitespace-pre-wrap break-words text-sm text-keryx-text">{active.prompt}</div>
             )}
             {status && <div className="text-sm text-keryx-dim">{status}</div>}
-            {stage === "submitted" && !isLocked(active) && (
+            {stage === "submitted" && !isLocked(active) && !active.error && (
               <div className="mt-3 flex items-center gap-2 text-sm text-keryx-green">
                 <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-keryx-cta" />
                 Listening for the answer…
@@ -695,19 +768,19 @@ export function Ai() {
                     className="text-sm text-keryx-green"
                     disabled={busy}
                     onClick={() =>
-                      sendMessage({ draft: active.prompt, thread: threadMessages(history, threadOf(active)), retryWeb: true })
+                      sendMessage({ draft: active.prompt, thread, retryWeb: true })
                     }
                   >
-                    Search the web and ask again
+                    Search the web and ask again{h19 && ` · ${threadPrice(active.prompt, { retryWeb: true })}`}
                   </button>
                 )}
                 {!active.decision && looksTruncated(answer, active.maxTokens ?? 2_048) && (
                   <button
                     className="text-sm text-keryx-green"
                     disabled={busy}
-                    onClick={() => sendMessage({ draft: "", thread: threadMessages(history, threadOf(active)), continuing: true })}
+                    onClick={() => sendMessage({ draft: "", thread, continuing: true })}
                   >
-                    Continue
+                    Continue{h19 && ` · ${threadPrice("", { continuing: true })}`}
                   </button>
                 )}
               </div>
@@ -727,12 +800,12 @@ export function Ai() {
                 />
               </label>
               <div className="mt-1 text-xs text-keryx-dim">
-                Earlier messages of this conversation are sent along, sealed. {formatKrx(totalSompiFor(active.modelId))} KRX.
+                Earlier messages of this conversation are sent along, sealed. Cost: {followUpPrice}.
               </div>
               <div className="mt-3">
                 <Button
                   onClick={() =>
-                    sendMessage({ draft: followUp, thread: threadMessages(history, threadOf(active)), onSent: () => setFollowUp("") })
+                    sendMessage({ draft: followUp, thread, onSent: () => setFollowUp("") })
                   }
                   disabled={busy || !followUp.trim()}
                 >
@@ -747,7 +820,7 @@ export function Ai() {
           )}
 
           <div className="flex flex-col gap-2">
-            {stage === "submitted" && !isLocked(active) && (
+            {stage === "submitted" && !isLocked(active) && !active.error && (
               <Button variant="ghost" onClick={() => checkOnce()}>
                 Check now
               </Button>
