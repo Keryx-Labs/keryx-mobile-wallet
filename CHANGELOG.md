@@ -2,7 +2,7 @@
 
 All notable changes to the mobile app. Format loosely follows Keep a Changelog.
 
-## [Unreleased] — First Contact (DAA 189,350,000)
+## [1.3.0] — 2026-12-28 — First Contact (DAA 189,350,000)
 
 ### Added
 - **Nine-tier lineup** with Cerno-27B (decisions) and Qwen4-35B-A3B, a 64k-token context and answers
