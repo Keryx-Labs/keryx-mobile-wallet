@@ -4,11 +4,12 @@
 import { byteLength, composePrompt } from "./compose";
 import { buildKeryxContext, fetchLiveFacts, isKeryxQuestion, namesKeryx } from "./keryxContext";
 import { replyLanguageLine } from "./language";
+import { tokenEstimate } from "./tokenEstimate";
 import { buildWebContext, isSearchRequest, searchWeb, stripWebPrefix, wantsWeb, type WebMode } from "./webSearch";
 import type { AiProviders, FactsApi, NetworkInfo } from "./factsApi";
 
 export const CONTINUE_PROMPT = "Continue exactly where you stopped.";
-const FACTS_BUDGET_BYTES = 3_500;
+const FACTS_BUDGET_BYTES = 9_000;
 const WEB_BUDGET_BYTES = 2_600;
 const WEB_MIN_BYTES = 700;
 
@@ -47,6 +48,52 @@ export interface ChatPrompt {
   sources?: { title: string; url: string }[];
   /** The web search failed; the prompt went out without it. */
   webError?: string;
+  /** The prompt with its conversation cut to `ratio` of its size, older exchanges first; null when none is left. */
+  shrink: (ratio: number) => string | null;
+}
+
+function dateLineOf(clock: Date): string {
+  return (
+    `Current date and time: ${clock.toUTCString().replace(/:\d\d GMT$/, " UTC")} (${clock.toISOString().slice(0, 10)}). ` +
+    "Mention it only when the question is about the date, the day or the time.\n\n"
+  );
+}
+
+const guidanceFor = (web: boolean) =>
+  "Reply in the language of the user's message below, whatever the language of the material above. " +
+  "Do not introduce yourself and do not describe the Keryx network unless the user asks about it. " +
+  (web
+    ? "\n\n"
+    : "No web search was made for this message: never claim you searched the web, cite online sources " +
+      "or give live figures you do not have.\n\n");
+
+function replyTailOf(question: string): string {
+  const line = replyLanguageLine(question);
+  return line ? `\n\n${line}` : "";
+}
+
+/** Whether a typed message is searched. One naming Keryx is answered from the Keryx facts unless a search is asked for. */
+function plansWeb(draft: string, mode: WebMode): boolean {
+  const keryxOnly = namesKeryx(draft) && !isSearchRequest(draft) && stripWebPrefix(draft) === draft;
+  return mode !== "off" && (mode === "on" || (!keryxOnly && wantsWeb(draft)));
+}
+
+// Densest an attached facts or web block reads, in bytes per estimated token.
+const ATTACHED_BYTES_PER_TOKEN = 2.3;
+
+/** Size of the prompt `buildChatPrompt` makes, with the facts and web blocks at their largest. */
+export function quoteChatPrompt(
+  a: Pick<ChatPromptArgs, "draft" | "history" | "continuing" | "retryWeb" | "budgetBytes" | "webMode" | "now">
+): { bytes: number; tokens: number } {
+  const continuing = !!a.continuing;
+  const draft = a.draft.trim();
+  const question = continuing ? CONTINUE_PROMPT : stripWebPrefix(draft).trim();
+  const web = !!a.retryWeb || (!continuing && plansWeb(draft, a.webMode));
+  const facts = !continuing && isKeryxQuestion(question, a.history[a.history.length - 1]);
+  const attached = (facts ? FACTS_BUDGET_BYTES : 0) + (web ? WEB_BUDGET_BYTES : 0);
+  const frame = dateLineOf(a.now ?? new Date()) + guidanceFor(false) + replyTailOf(question);
+  const text = frame + composePrompt(a.history, question, a.budgetBytes - attached - byteLength(frame), continuing).prompt;
+  return { bytes: byteLength(text) + attached, tokens: tokenEstimate(text) + Math.ceil(attached / ATTACHED_BYTES_PER_TOKEN) };
 }
 
 export async function buildChatPrompt(a: ChatPromptArgs): Promise<ChatPrompt> {
@@ -65,10 +112,7 @@ export async function buildChatPrompt(a: ChatPromptArgs): Promise<ChatPrompt> {
   let webBlock = "";
   let sources: ChatPrompt["sources"];
   let webError: string | undefined;
-  // Auto mode searches every message but small talk, writing tasks, calculations and pasted material.
-  const keryxOnly = namesKeryx(draft) && !isSearchRequest(draft) && stripWebPrefix(draft) === draft;
-  const withWeb =
-    !!a.retryWeb || (!continuing && a.webMode !== "off" && (a.webMode === "on" || (!keryxOnly && wantsWeb(draft))));
+  const withWeb = !!a.retryWeb || (!continuing && plansWeb(draft, a.webMode));
   if (withWeb) {
     const cap = Math.min(WEB_BUDGET_BYTES, budget - byteLength(question) - 256);
     if (cap >= WEB_MIN_BYTES) {
@@ -85,29 +129,26 @@ export async function buildChatPrompt(a: ChatPromptArgs): Promise<ChatPrompt> {
   }
 
   // The miner is stateless and the model has no clock: every prompt opens with the time.
-  const clock = a.now ?? new Date();
-  const dateLine =
-    `Current date and time: ${clock.toUTCString().replace(/:\d\d GMT$/, " UTC")} (${clock.toISOString().slice(0, 10)}). ` +
-    "Mention it only when the question is about the date, the day or the time.\n\n";
-  const guidance =
-    "Reply in the language of the user's message below, whatever the language of the material above. " +
-    "Do not introduce yourself and do not describe the Keryx network unless the user asks about it. " +
-    (webBlock
-      ? "\n\n"
-      : "No web search was made for this message: never claim you searched the web, cite online sources " +
-        "or give live figures you do not have.\n\n");
-  const replyIn = replyLanguageLine(question);
-  const tail = replyIn ? `\n\n${replyIn}` : "";
+  const dateLine = dateLineOf(a.now ?? new Date());
+  const guidance = guidanceFor(!!webBlock);
+  const tail = replyTailOf(question);
   budget -= byteLength(dateLine) + byteLength(guidance) + byteLength(tail);
 
-  const composed = composePrompt(a.history, question, budget, continuing);
+  const head = dateLine + factsBlock + webBlock + guidance;
+  let composed = composePrompt(a.history, question, budget, continuing);
+  const text = () => head + composed.prompt + tail;
   return {
     question,
-    prompt: dateLine + factsBlock + webBlock + guidance + composed.prompt + tail,
+    prompt: text(),
     used: composed.used,
     factsBytes: byteLength(factsBlock),
     sources,
     webError,
+    shrink: (ratio) => {
+      if (composed.used === 0) return null;
+      composed = composePrompt(a.history, question, Math.floor(byteLength(composed.prompt) * ratio), continuing);
+      return text();
+    },
   };
 }
 
