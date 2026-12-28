@@ -1,7 +1,7 @@
 // Opening the sealed answers of a private request (requester side), as the website chat does.
 
 import type { SealedResponse } from "../chain";
-import { hexToBytes, openResponse, openResponseBytes } from "./privateInference";
+import { hexToBytes, openResponseInflated } from "./privateInference";
 import { decodeDecisionAnswer, formatDecision, type DecisionKind, type DecisionOption } from "./decision";
 
 export interface OpenedAnswer {
@@ -18,26 +18,29 @@ export interface OpenedAnswers {
 }
 
 /** Opens every answer with the request secret; bodies that are not envelopes are reported as text. */
-export function openAnswers(
+export async function openAnswers(
   secret: Uint8Array,
   requestTxId: string,
   responses: SealedResponse[],
   decision?: { kind: DecisionKind; options: DecisionOption[] }
-): OpenedAnswers {
+): Promise<OpenedAnswers> {
   const opened: OpenedAnswer[] = [];
   let unreadable: string | null = null;
   for (const r of responses) {
     try {
+      const body = await openResponseInflated(secret, requestTxId, r.responderPubkey, hexToBytes(r.bodyHex));
+      const decoded = decodeDecisionAnswer(body);
       if (decision) {
-        const decoded = decodeDecisionAnswer(openResponseBytes(secret, requestTxId, r.responderPubkey, hexToBytes(r.bodyHex)));
         const text = decoded && formatDecision(decision.kind, decision.options, decoded);
         if (!decoded || !text) {
           unreadable = "a decision answer that does not match the request";
           continue;
         }
         opened.push({ text, responder: r.responderPubkey, choice: decoded.scores.indexOf(Math.max(...decoded.scores)) });
+      } else if (decoded) {
+        unreadable = "a decision whose options are not on this device";
       } else {
-        opened.push({ text: openResponse(secret, requestTxId, r.responderPubkey, hexToBytes(r.bodyHex)), responder: r.responderPubkey });
+        opened.push({ text: new TextDecoder().decode(body), responder: r.responderPubkey });
       }
     } catch {
       try {

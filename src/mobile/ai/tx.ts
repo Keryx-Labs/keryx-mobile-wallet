@@ -8,7 +8,7 @@
 import * as kaspa from "../../sdk/kaspa.js";
 import type { Utxo } from "../chain";
 import { buildBroadcastBody, BroadcastTx, SerializableTx, MAX_TX_INPUTS } from "../chain";
-import { AI_REQUEST_SUBNETWORK_ID, MIN_AI_REQUEST_PRIORITY_FEE, aiRequestHashOfPayload } from "./payload";
+import { AI_REQUEST_PART_SUBNETWORK_ID, AI_REQUEST_SUBNETWORK_ID, MIN_AI_REQUEST_PRIORITY_FEE, aiRequestHashOfPayload } from "./payload";
 
 // Script opcodes for the CSV-pay-to-pubkey escrow (keryx-node crypto/txscript).
 const OP_CHECKSEQUENCEVERIFY = 0xb1;
@@ -54,21 +54,26 @@ export interface AiRequestSpend {
   payloadHex: string;
   rewardSompi: bigint;
   priorityFeeSompi?: bigint;
+  /** From First Contact the request pays its priority fee alone. */
+  h19?: boolean;
 }
 
 // KIP-9 storage mass bound kept below the node's standard limit (mirrors the website's wallet).
 const STORAGE_MASS_PARAMETER = 1_000_000_000_000n;
 const MASS_BUDGET = 80_000n;
 
-/** Whether a change output next to the reward vault keeps the storage mass under budget. */
-export function requestChangeFits(changeSompi: bigint, rewardSompi: bigint): boolean {
+/**
+ * Whether a change output next to the reward vault keeps the storage mass under budget.
+ * `freeVault`: from First Contact the node does not charge the vault.
+ */
+export function requestChangeFits(changeSompi: bigint, rewardSompi: bigint, freeVault = false): boolean {
   if (changeSompi <= 0n) return false;
-  const vaultMass = rewardSompi > 0n ? STORAGE_MASS_PARAMETER / rewardSompi : 0n;
+  const vaultMass = rewardSompi > 0n && !freeVault ? STORAGE_MASS_PARAMETER / rewardSompi : 0n;
   return STORAGE_MASS_PARAMETER / changeSompi + vaultMass <= MASS_BUDGET;
 }
 
 /** Confirmed UTXOs, largest first, pooled until the change is large enough. Callers pass mature UTXOs. */
-export function selectRequestInputs(utxos: Utxo[], priorityFeeSompi: bigint, rewardSompi: bigint): Utxo[] {
+export function selectRequestInputs(utxos: Utxo[], priorityFeeSompi: bigint, rewardSompi: bigint, freeVault = false): Utxo[] {
   const candidates = utxos
     .filter((u) => u.blockDaaScore > 0n)
     .sort((a, b) => (a.amountSompi < b.amountSompi ? 1 : a.amountSompi > b.amountSompi ? -1 : 0));
@@ -78,7 +83,7 @@ export function selectRequestInputs(utxos: Utxo[], priorityFeeSompi: bigint, rew
     if (selected.length >= MAX_TX_INPUTS) break;
     selected.push(c);
     total += c.amountSompi;
-    if (requestChangeFits(total - priorityFeeSompi - rewardSompi, rewardSompi)) break;
+    if (requestChangeFits(total - priorityFeeSompi - rewardSompi, rewardSompi, freeVault)) break;
   }
   return selected;
 }
@@ -166,7 +171,7 @@ export function signAiRequest(req: AiRequestSpend): SignedAiRequest {
 
   let fee = priorityFee;
   let { tx, change } = build(fee);
-  const massFee = (kaspa.calculateTransactionFee(req.networkId, tx) ?? 0n) as bigint;
+  const massFee = req.h19 ? 0n : ((kaspa.calculateTransactionFee(req.networkId, tx) ?? 0n) as bigint);
   if (massFee > fee) {
     fee = massFee;
     if (total <= reward + fee) throw new Error("Your balance can't cover this AI request (network fee).");
@@ -197,5 +202,10 @@ export function signAiRequest(req: AiRequestSpend): SignedAiRequest {
 
 function hexToU8(hex: string): Uint8Array {
   return Uint8Array.from(hexToBytes(hex));
+}
+
+/** An AiRequestPart: no input, no output, no fee; the payload is the part. */
+export function buildRequestPart(payloadHex: string): BroadcastTx {
+  return { version: 0, inputs: [], outputs: [], lock_time: 0n, subnetwork_id: AI_REQUEST_PART_SUBNETWORK_ID, gas: 0n, payload: payloadHex };
 }
 // end of tx.ts

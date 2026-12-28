@@ -31,11 +31,13 @@ export interface AiHistoryEntry {
   conversationId?: string;
   maxTokens?: number;
   sources?: { title: string; url: string }[];
-  /** Set on a decision request (H18 tiers 0 and 1): how to read its answer. */
+  /** Set on a decision request (decision models): how to read its answer. */
   decision?: { kind: DecisionKind; options: DecisionOption[] };
   /** Answers that could be opened, and how many of them match the one shown. */
   answersOpened?: number;
   answersAgreeing?: number;
+  /** Why the network will not answer this request (a part of it was refused). */
+  error?: string;
 }
 
 interface RawStore {
