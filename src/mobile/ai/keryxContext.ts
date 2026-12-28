@@ -10,7 +10,7 @@
 import { type AiProviders, type FactsApi, formatHashrate, type MarketData, type NetworkInfo } from "./factsApi";
 import { WHITEPAPER_MD } from "./whitepaper";
 import { byteLength } from "./compose";
-import { lineupAt } from "./lineup";
+import { isH19Active, lineupAt } from "./lineup";
 
 const TRIGGER =
   /(?<!\p{L})(keryx|krx|kaspa|blockdag|ghostdag|proof[- ]of[- ]model|pom|tiers?|escrow|strikes?|halving|supply|emission|wallets?|miners?|mining|hashrate|hash rate|rewards?|burn(ed|ing|s)?|roadmap|phases?|bridges?|explorer|price|market cap|exchanges?|listings?|pools?|suprnova|neuropool|daa|testnet|mainnet|whitepaper|keryxhash|kheavyhash|gpu|vram|inference|asic|coin|token|minage|mineurs?|récompenses?|émission|portefeuilles?|prix|pont|feuille de route|brûl(é|e|ée|és|ées|age)s?)(?!\p{L})/iu;
@@ -27,17 +27,29 @@ const STOPWORDS = new Set(
 );
 
 /** Fixed facts every Keryx block carries, so a general question gets the essentials even when no whitepaper section matches. */
-const CORE_FACTS =
+const COMMON_FACTS =
   "- The coin is called Keryx; its ticker is spelled K-R-X. On the public testnet the coin has no value.\n" +
   "- Keryx is a proof-of-work BlockDAG forked from Kaspa (GHOSTDAG), about 10 blocks per second, with no premine and no token sale; 5% of each block subsidy goes to the protocol R&D treasury.\n" +
-  "- Mining and AI inference are one job: every mining GPU keeps a language model resident in VRAM and proves it on every block (Proof-of-Model); ASICs cannot mine it.\n" +
-  "- Users send an AI request as an on-chain transaction paid in Keryx coins; the inference reward is drawn among the miners of the model's tier who answered and passed the audit; all fees are burned.\n" +
+  "- Mining and AI inference are two jobs of the same GPU: mining (Proof-of-Model) is a walk over the weights of a language model kept resident in VRAM, which proves the GPU holds the model, not that it ran it; answering requests is separate work, paid by the requester, and a miner that ignores the requests assigned to it is struck, then suspended. ASICs cannot mine it.\n" +
+  "- Users send an AI request as an on-chain transaction paid in Keryx coins; the inference reward is drawn among the assigned miners who answered and passed the audit; all fees are burned.\n" +
   "- Verifiable inference: every answer commits to its computation and is audited on-chain at random points against the model's weights; a miner that skips or fails an audit is struck, on the same ladder as a missed request.\n" +
-  "- Encrypted inference: the prompt is encrypted end to end to the miners of the tier, and the answer is encrypted back to the requester; the chain only carries ciphertext.\n" +
+  "- Encrypted inference: the prompt is encrypted end to end to the miners of the tier, and the answer is encrypted back to the requester; the chain only carries ciphertext.\n";
+
+const H18_FACTS =
   "- Model tiers by GPU memory until H18 (DAA 171,205,000, 5 December 2026): tier 0 Qwen3.5-9B (8 GB), tier 1 GLM-4-9B (12 GB), tier 2 Gemma-4-12B (16 GB), tier 3 Qwen3.8-27B (24 GB), tier 4 Kimi-Linear-48B (32 GB).\n" +
   "- Model tiers from H18: tier 0 Kev-4B (8 GB, decisions), tier 1 GLiDE-9B (12 GB, decisions), tier 2 Gemma-4-26B-A4B (16 GB), tier 3 Inkling-2-Mini (24 GB), tier 4 Qwen3.8-27B TURBO (32 GB), tier 5 Ling-3.2-air (80 GB), tier 6 GLM-5.3-Flash (96 GB), tier 7 DeepSeek-V4.1-Flash (141 GB). Tiers below 100 % tier reward fund a tier reserve that pays tiers 5 to 7 above 100 %.\n" +
-  "- Roadmap: phases 1-4 delivered (genesis, economy, multi-model oracle, Proof-of-Model); phase 5 in progress (encrypted and verifiable inference delivered, sharded large models in progress); phase 6 next (Ethereum and Solana bridges, on-chain agent demo, model query API).\n" +
+  "- Roadmap: phases 1-4 delivered (genesis, economy, multi-model oracle, Proof-of-Model); phase 5 in progress (encrypted and verifiable inference delivered, sharded large models in progress); phase 6 next (Ethereum and Solana bridges, on-chain agent demo, model query API).\n";
+
+const FIRST_CONTACT_FACTS =
+  "- Model tiers since First Contact (DAA 189,350,000, 26 December 2026): tier 0 Kev-4B (8 GB, decisions), tier 1 GLiDE-9B (12 GB, decisions), tier 2 Gemma-4-26B-A4B (16 GB), tier 3 Cerno-27B (24 GB, decisions), tier 4 Inkling-2-Mini (32 GB), tier 5 Qwen4-35B-A3B (48 GB), tier 6 Ling-3.2-air (80 GB), tier 7 GLM-5.3-Flash (96 GB), tier 8 DeepSeek-V4.1-Flash (141 GB). Every tier has a 64k-token context and answers of up to 4,096 tokens. Tiers below 100 % tier reward fund a tier reserve that pays tiers 5 to 8 above 100 %.\n" +
+  "- Request prices are set in US dollars per token and paid in Keryx coins at a rate published on-chain every hour: 90 % goes to the miner, 10 % is burned. Three miners are drawn to answer each request.\n" +
+  "- Roadmap: phases 1-5 delivered (genesis, economy, multi-model oracle, Proof-of-Model, encrypted and verifiable inference up to First Contact at DAA 189,350,000). Phase 6 in progress: the Keryx Gateway for agents is delivered, the Base and Solana bridges come last. Phase 7 is research: post-quantum security (ML-DSA signatures, hybrid ML-KEM private inference), model split and VRAM pooling.\n";
+
+const SOFTWARE_FACTS =
   "- Software: keryxd node, keryx-miner (NVIDIA 8 GB+, Linux, Windows, HiveOS), web wallet, desktop wallet, browser extension, mobile wallet, explorer at keryx-labs.com.\n";
+
+const coreFacts = (networkId: string, daa: number | undefined) =>
+  COMMON_FACTS + (isH19Active(networkId, daa) ? FIRST_CONTACT_FACTS : H18_FACTS) + SOFTWARE_FACTS;
 
 export interface WhitepaperSection {
   title: string;
@@ -200,10 +212,13 @@ function priceWords(usd: number): string {
   return `${digits} US dollars, about ${(usd * 100).toPrecision(2)} US cents, which is less than one cent`;
 }
 
+const isTestnet = (f: LiveFacts) => !!f.info && f.info.network !== "mainnet" && f.info.network !== "keryx-mainnet";
+const networkOf = (f: LiveFacts) => (isTestnet(f) ? "testnet" : "mainnet");
+
 function liveLines(f: LiveFacts): string[] {
   const lines: string[] = [];
   const when = new Date(f.fetchedAt).toISOString().replace("T", " ").slice(0, 16) + " UTC";
-  const testnet = !!f.info && f.info.network !== "mainnet" && f.info.network !== "keryx-mainnet";
+  const testnet = isTestnet(f);
   lines.push(`Data fetched from keryx-labs.com at ${when}.`);
   if (testnet) lines.push(`These live numbers describe the public testnet (${f.info!.network}), not mainnet: testnet coins have no value and its supply, hashrate and miner counts are much smaller than mainnet's.`);
   if (f.info) {
@@ -215,7 +230,7 @@ function liveLines(f: LiveFacts): string[] {
     lines.push(
       `Supply: ${Math.round(i.circulating_supply_krx ?? i.total_supply_krx).toLocaleString("en-US")} coins in circulation after burns ` +
         `(${Math.round(i.total_supply_krx).toLocaleString("en-US")} mined), ` +
-        `${Math.round(i.burned_krx).toLocaleString("en-US")} coins burned so far, max supply ${Math.round(i.max_supply_krx).toLocaleString("en-US")} coins ` +
+        `${Math.round(i.burned_krx).toLocaleString("en-US")} coins burned so far, max supply about ${Math.round(i.max_supply_krx).toLocaleString("en-US")} coins projected net of burns, 9,905,000,000 gross ` +
         `(${i.mined_pct.toFixed(2)} % emitted). ${Math.round(i.total_escrow_krx).toLocaleString("en-US")} coins locked in miner escrow. ` +
         `${i.total_real_inferences.toLocaleString("en-US")} inferences served on-chain.`
     );
@@ -235,7 +250,7 @@ function liveLines(f: LiveFacts): string[] {
   }
   const prov = f.providers;
   if (prov) {
-    const perTier = lineupAt(testnet ? "testnet" : "mainnet", f.info?.last_daa_score).map(
+    const perTier = lineupAt(networkOf(f), f.info?.last_daa_score).map(
       (m) => `${m.model} (tier ${m.tier}, ${m.vram} GB): ${new Set(prov.cohort.filter((p) => p.tier === m.tier).map((p) => p.escrow_pubkey)).size}`,
     );
     lines.push(`Miners serving inference right now, by model: ${perTier.join("; ")}.`);
@@ -257,7 +272,7 @@ const FOOTER =
 
 /** The facts block for `question`, at most `maxBytes`. Empty when nothing useful fits. */
 export function buildKeryxContext(question: string, facts: LiveFacts, maxBytes: number): string {
-  const live = CORE_FACTS + "\nLive data:\n" + liveLines(facts).map((l) => `- ${l}`).join("\n") + "\n";
+  const live = coreFacts(networkOf(facts), facts.info?.last_daa_score) + "\nLive data:\n" + liveLines(facts).map((l) => `- ${l}`).join("\n") + "\n";
   const budget = maxBytes - byteLength(HEADER) - byteLength(FOOTER) - byteLength(live);
   if (budget < 0) return "";
   let picked = relevantSections(question, budget - 64);
